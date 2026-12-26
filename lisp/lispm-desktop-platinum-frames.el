@@ -311,7 +311,9 @@ resized; tiled and side windows cannot."
 ;; `lispm-desktop-platinum-move-window', `lispm-desktop-platinum-raise-window',
 ;; `lispm-desktop-platinum-show-window' and `lispm-desktop-platinum-hide-window'.
 ;; Pressed, the frame moves its window, as Mac OS 9's did; see "Moving and
-;; growing windows" below.
+;; growing windows" below.  On Wayland and X11, where the window system
+;; has no window of its own for a child frame to resize, the frame's four
+;; strips instead drag the corresponding edge by an outline.
 ;;
 ;; On macOS the window system also resizes an undecorated frame, as both
 ;; are, dragged by its edges, behind Emacs's back, and parts the two:
@@ -624,6 +626,52 @@ left out, which spares writing and reading them again."
                             (>= top (+ y height)) (<= (+ top down) y))))))
           (dom-children svg))))
 
+(defvar lispm-desktop-platinum--edge-keymaps nil
+  "Keymaps for the four frame strips, by edge symbol.")
+
+(defun lispm-desktop-platinum--edge-press-edges (event edge)
+  "Return the edges to drag when EVENT presses frame strip EDGE.
+A press near either end of a horizontal strip also drags the left or
+right edge, so the strip's corners resize diagonally as Mac OS 9's grow
+box did."
+  (let ((edges (list edge)))
+    (when (memq edge '(top bottom))
+      (let* ((outer (lispm-desktop-platinum-window-outer
+                     (lispm-desktop-platinum-window-frame-p
+                      (window-frame (posn-window (event-start event))))))
+             (absolute (mouse-absolute-pixel-position))
+             (origin (lispm-desktop-platinum-origin (frame-parent outer)))
+             (relative-x (and absolute
+                              (- (car absolute)
+                                 (car (frame-position outer))
+                                 (car origin)))))
+        (when relative-x
+          (let ((corner 12))
+            (cond ((<= relative-x corner)
+                   (push 'left edges))
+                  ((>= relative-x (- (frame-pixel-width outer) corner))
+                   (push 'right edges)))))))
+    edges))
+
+(defun lispm-desktop-platinum--edge-keymap (edge)
+  "Return the keymap for pressing frame strip EDGE.
+On macOS the window system resizes the frame's edges itself, so these
+keymaps are only installed on the other systems."
+  (or (alist-get edge lispm-desktop-platinum--edge-keymaps)
+      (let ((map (make-sparse-keymap)))
+        (keymap-set map "<down-mouse-1>"
+                    (lambda (event)
+                      (interactive "e")
+                      (when-let* ((frame (lispm-desktop-platinum-window-frame-p
+                                          (window-frame (posn-window (event-start event))))))
+                        (lispm-desktop-platinum-drag-outline
+                         frame 'grow
+                         (lispm-desktop-platinum--edge-press-edges event edge)))))
+        (keymap-set map "<mouse-1>" #'ignore)
+        (keymap-set map "<drag-mouse-1>" #'ignore)
+        (push (cons edge map) lispm-desktop-platinum--edge-keymaps)
+        map)))
+
 (defun lispm-desktop-platinum--frame-text (svg width height)
   "Return the text drawing SVG, a window's frame WIDTH by HEIGHT pixels:
 each of its strips, see `lispm-desktop-platinum--frame-strips', an image
@@ -636,21 +684,23 @@ however large the window."
   (pcase-let ((`(,top ,left ,right ,bottom) (lispm-desktop-platinum--frame-strips width height))
               ;; The line as tall as its images, the font's height aside.
               (newline (propertize "\n" 'line-height t)))
-    (cl-flet ((strip (rectangle)
+    (cl-flet ((strip (rectangle edge)
                 (propertize " " 'display
                             (svg-image (apply #'lispm-desktop-platinum--svg-part svg rectangle)
-                                       :ascent 100 :scale 1)))
+                                       :ascent 100 :scale 1)
+                            'keymap (unless (lispm-desktop-macos-p)
+                                      (lispm-desktop-platinum--edge-keymap edge))))
               (shown-p (rectangle) (and (> (nth 2 rectangle) 0) (> (nth 3 rectangle) 0))))
       (concat (when (shown-p top)
-                (concat (strip top) newline))
+                (concat (strip top 'top) newline))
               (when (shown-p left)
-                (concat (strip left)
+                (concat (strip left 'left)
                         (propertize " " 'display
                                     `(space :width (,(- width (nth 2 left) (nth 2 right)))
                                             :height (,(nth 3 left)) :ascent 100))
-                        (strip right) newline))
+                        (strip right 'right) newline))
               (when (shown-p bottom)
-                (concat (strip bottom) newline))))))
+                (concat (strip bottom 'bottom) newline))))))
 
 (defvar lispm-desktop-platinum--frame-text-cache (make-hash-table :test #'equal)
   "Shared bounded cache of frame strip text by palette, look, size and active.")
@@ -1317,7 +1367,32 @@ see `lispm-desktop-app-window--tty-geometry'."
         (cons (/ width 8) (/ height 16))
       (cons width height))))
 
-(defun lispm-desktop-platinum-drag-outline (frame kind)
+(defun lispm-desktop-platinum--edge-resize-rectangle
+    (position width height delta least edges)
+  "Return the outer rectangle (X Y WIDTH HEIGHT) after dragging EDGES by DELTA.
+POSITION is (X . Y), WIDTH and HEIGHT the outer frame's size, DELTA
+(DX . DY) the pointer's movement in pixels, LEAST (MIN-DX . MIN-DY)
+the least change the window may shrink by (both <= 0), and EDGES a
+list of `left', `right', `top', `bottom': the edges being dragged.
+Edges not in EDGES stay fixed, so dragging the left or top edge moves
+the opposite edge with the pointer instead of the window's origin."
+  (pcase-let ((`(,dx . ,dy) delta)
+              (`(,min-dx . ,min-dy) least))
+    (let* ((change-width (+ (if (memq 'right edges) dx 0)
+                            (if (memq 'left edges) (- dx) 0)))
+           (change-height (+ (if (memq 'bottom edges) dy 0)
+                             (if (memq 'top edges) (- dy) 0)))
+           (new-width (max (+ width (min 0 min-dx)) (+ width change-width)))
+           (new-height (max (+ height (min 0 min-dy)) (+ height change-height)))
+           (new-x (if (memq 'left edges)
+                      (+ (car position) (- width new-width))
+                    (car position)))
+           (new-y (if (memq 'top edges)
+                      (+ (cdr position) (- height new-height))
+                    (cdr position))))
+      (list new-x new-y new-width new-height))))
+
+(defun lispm-desktop-platinum-drag-outline (frame kind &optional edges)
   "Move floating window FRAME, KIND `move', or grow it, KIND `grow', by an
 outline the mouse drags, as Mac OS 9's DragWindow and GrowWindow did.
 The outline follows the mouse from where the button was pressed, see
@@ -1328,8 +1403,13 @@ up and leaves it where it was; a press let go where it was is a click,
 handed on.  On a text terminal, which draws no outline, the window
 itself comes in front with the keyboard as the button goes down and
 follows the mouse, and goes back where it was when the drag is given
-up.  Return non-nil when the window moved or grew."
-  (let* ((outer (lispm-desktop-platinum-window-outer frame))
+up.  EDGES, when KIND is `grow', lists the frame's edges being dragged
+(`left', `right', `top', `bottom'); the opposite edges stay fixed, so
+the four edges and corners resize like macOS's frame edges.  It
+defaults to `(right bottom)', the grow box's corner.  Return non-nil
+when the window moved or grew."
+  (let* ((edges (or edges '(right bottom)))
+         (outer (lispm-desktop-platinum-window-outer frame))
          (parent (frame-parent outer))
          (origin (lispm-desktop-platinum-origin parent))
          (live (lispm-desktop-tty-p frame))
@@ -1344,14 +1424,15 @@ up.  Return non-nil when the window moved or grew."
           (lambda (delta)
             (if (eq kind 'move)
                 (list (+ (car position) (car delta)) (+ (cdr position) (cdr delta)) width height)
-              (list (car position) (cdr position)
-                    (+ width (max (min 0 (car least)) (car delta)))
-                    (+ height (max (min 0 (cdr least)) (cdr delta)))))))
+              (lispm-desktop-platinum--edge-resize-rectangle
+               position width height delta least edges))))
          (place
           (lambda (delta)
             (pcase-let ((`(,x ,y ,new-width ,new-height) (funcall rectangle delta)))
               (if (eq kind 'move)
                   (set-frame-position outer x y)
+                (unless (and (= x (car position)) (= y (cdr position)))
+                  (set-frame-position outer x y))
                 (set-frame-size frame (+ (car text) (- new-width width))
                                 (+ (cdr text) (- new-height height)) t)
                 (lispm-desktop-platinum-frame-update frame)))))
