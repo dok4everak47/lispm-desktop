@@ -53,6 +53,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'lispm-desktop-core)
 (require 'url-parse)
 (require 'url-util)
 (require 'lispm-local-http)
@@ -337,7 +338,8 @@ SELECTED, HITS where its buttons are, see the page's drawings."
                     (stringp (gethash (plist-get item :id) lispm-desktop-app-yeetube-page--thumbnails))
                     (eq (lispm-desktop-app-yeetube-page-colors) lispm-desktop-app-yeetube-page-dark)
                     (plist-get row :state)
-                    (lispm-desktop-current-language))))
+                    (lispm-desktop-current-language)
+                    (lispm-desktop-scale-key))))
     (or (and (memq kind '(result compact)) (gethash key lispm-desktop-app-yeetube--images))
         (let* ((drawn (pcase kind
                         ('result (list (lispm-desktop-app-yeetube-page-result item width selected)))

@@ -37,6 +37,7 @@
 
 ;;; Code:
 
+(require 'lispm-desktop-core)
 (require 'lispm-ui-palette)
 (require 'lispm-ui-look)
 (require 'lispm-ui-draw)
@@ -238,6 +239,26 @@ or window chrome emits area symbols from `lispm-ui-modal-areas' before
                          'lispm-ui-text-cjk-family)
   (advice-add 'lispm-ui-text-cjk-family :around
               #'lispm-desktop-ui-compat--cjk-family))
+
+(defun lispm-desktop-ui-compat--scaled-image-key (key)
+  "Return KEY with the display's scale appended, when KEY is a list.
+Images which depend on the display's scale are drawn again when the
+scale changes, and kept apart from those drawn at another scale."
+  (let ((scale (lispm-desktop-scale-key)))
+    (cond ((proper-list-p key) (append key (list scale)))
+          ((consp key) (list key scale))
+          (t key))))
+
+(defun lispm-desktop-ui-compat--cached-image (orig-fn table lru-table limit key draw)
+  "Give `lispm-ui--cached-image' keys that include the display's scale."
+  (funcall orig-fn table lru-table limit
+           (lispm-desktop-ui-compat--scaled-image-key key)
+           draw))
+
+(unless (advice-member-p #'lispm-desktop-ui-compat--cached-image
+                         'lispm-ui--cached-image)
+  (advice-add 'lispm-ui--cached-image :around
+              #'lispm-desktop-ui-compat--cached-image))
 
 (provide 'lispm-desktop-ui-compat)
 ;;; lispm-desktop-ui-compat.el ends here

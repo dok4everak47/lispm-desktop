@@ -256,7 +256,7 @@ LAYOUT is a value of `lispm-desktop-workspaces--layout'."
 
 (defun lispm-desktop-workspaces--image (index layout selected)
   "Return the thumbnail image of workspace INDEX, of LAYOUT, maybe SELECTED."
-  (let ((key (cons index selected)))
+  (let ((key (list index selected (lispm-desktop-scale-key))))
     (or (cdr (assoc key lispm-desktop-workspaces--images))
         (let ((image (svg-image (lispm-desktop-workspaces--thumbnail layout selected)
                                 :ascent 'center :scale 1)))

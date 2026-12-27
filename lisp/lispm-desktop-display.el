@@ -67,6 +67,7 @@
 (require 'lispm-desktop-apps)
 (require 'lispm-desktop-app-window)
 (require 'lispm-desktop-coherence)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-i18n)
 (require 'lispm-exec)
 
@@ -117,7 +118,7 @@ applications' executable.")
 built here, from their sources and for this Emacs: a plist of :directory,
 named by what they are built from, :module, :executable and :commands,
 the clang commands building them; or nil where they cannot be built."
-  (when-let* (((eq system-type 'darwin))
+  (when-let* (((lispm-desktop-capability-available-p 'standalone-windows))
               ((executable-find "xcrun"))
               (header (lispm-desktop-display--module-header)))
     (let* ((display (expand-file-name "display.m" lispm-desktop-display-source-directory))
@@ -190,7 +191,9 @@ draw the windows of applications of their own here, now."
   (or (and (featurep 'lispm-desktop-display-module)
            (lispm-desktop-display-module-available-p))
       (when-let* (((fboundp 'module-load))
-                  ((eq (framep (selected-frame)) 'ns))
+                  ((lispm-desktop-capability-available-p 'standalone-windows
+                                                         (selected-frame)))
+                  ((eq (lispm-desktop-frame-type (selected-frame)) 'ns))
                   (plan (lispm-desktop-display--build-plan))
                   ((lispm-desktop-display--built-p plan)))
         (condition-case err

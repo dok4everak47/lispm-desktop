@@ -29,6 +29,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'lispm-desktop-i18n)
 
 (declare-function lispm-ui-signal-p "lispm-ui-frp" (object))
@@ -441,6 +442,209 @@ what a graphical display gets."
        (or (not (display-graphic-p frame))
            (and (fboundp 'image-type-available-p)
                 (not (image-type-available-p 'svg))))))
+
+;;;; Platform, scale and capabilities
+
+(defun lispm-desktop-frame-type (&optional frame)
+  "Return the window system type of FRAME, as `framep' names it.
+A graphical frame gives `ns', `pgtk', `x' and the like; a text terminal
+or a batch frame gives t; FRAME defaults to the selected one."
+  (framep (or frame (selected-frame))))
+
+(defun lispm-desktop-pgtk-p (&optional frame)
+  "Return non-nil when FRAME is a pure GTK frame."
+  (eq (lispm-desktop-frame-type frame) 'pgtk))
+
+(defun lispm-desktop-wayland-p (&optional frame)
+  "Return non-nil when FRAME draws on a Wayland display.
+A pgtk Emacs asks GTK for its display class; the session's type is
+consulted only for a pgtk frame whose class GTK cannot tell."
+  (and (display-graphic-p frame)
+       (let ((class (condition-case nil
+                        (and (fboundp 'pgtk-backend-display-class)
+                             (funcall 'pgtk-backend-display-class))
+                      (error nil))))
+         (cond (class (string-equal class "GdkWaylandDisplay"))
+               ((lispm-desktop-pgtk-p frame)
+                (equal (getenv "XDG_SESSION_TYPE") "wayland"))
+               (t nil)))))
+
+(defun lispm-desktop-backend (&optional frame)
+  "Return a symbol naming FRAME's display backend, or nil without one:
+`ns', `pgtk-wayland', `pgtk-x11', `x', `tty', or whatever `framep'
+names the frame."
+  (let ((type (lispm-desktop-frame-type frame)))
+    (cond ((not (display-graphic-p frame))
+           (and (not noninteractive) 'tty))
+          ((eq type 'pgtk)
+           (if (lispm-desktop-wayland-p frame) 'pgtk-wayland 'pgtk-x11))
+          ((eq type 't) (and (not noninteractive) 'tty))
+          (t type))))
+
+(defun lispm-desktop-scale-factor (&optional frame)
+  "Return FRAME's scale factor as a positive float, by default the
+selected frame's: how many device pixels a logical pixel takes.  Return
+1.0 where Emacs cannot report one."
+  (let ((factor (and (fboundp 'frame-scale-factor)
+                     (condition-case nil
+                         (funcall 'frame-scale-factor frame)
+                       (error nil)))))
+    (if (and (numberp factor) (>= factor 1.0))
+        (float factor)
+      1.0)))
+
+(defun lispm-desktop-scale-key (&optional frame)
+  "Return FRAME's scale as an integer percentage, for cache keys.
+Images and drawings cached with this key are made again when the scale
+changes, see `lispm-desktop-invalidate-scale-caches'."
+  (round (* 100 (lispm-desktop-scale-factor frame))))
+
+(defun lispm-desktop--capability-system-frame-resize (frame)
+  "Return non-nil when the window system resizes undecorated FRAME from
+its corners: on macOS, unless it is full screen."
+  (and (eq (lispm-desktop-frame-type frame) 'ns)
+       (frame-parameter frame 'undecorated)
+       (not (memq (frame-parameter frame 'fullscreen) '(fullboth fullscreen)))))
+
+(defun lispm-desktop--capability-child-frame-unclipped (frame)
+  "Return non-nil when child frames of FRAME may pass their parent's edges."
+  (eq (lispm-desktop-frame-type frame) 'ns))
+
+(defun lispm-desktop--capability-glass (frame)
+  "Return non-nil when FRAME's window system can draw glass windows."
+  (and (eq (lispm-desktop-frame-type frame) 'ns)
+       (not (lispm-desktop-tty-p frame))))
+
+(defun lispm-desktop--capability-watch-pointer (frame)
+  "Return non-nil when FRAME's window system can draw the watch pointer."
+  (eq (lispm-desktop-frame-type frame) 'ns))
+
+(defun lispm-desktop--capability-standalone-windows (_frame)
+  "Return non-nil when applications may open in windows of their own."
+  (lispm-desktop-macos-p))
+
+(defun lispm-desktop--capability-child-frame-opacity (frame)
+  "Return non-nil when child frames of FRAME may be translucent."
+  (eq (lispm-desktop-frame-type frame) 'ns))
+
+(defun lispm-desktop--capability-eager-text-measure (frame)
+  "Return non-nil when styled text may be measured before redisplay."
+  (not (eq (lispm-desktop-frame-type frame) 'ns)))
+
+(defun lispm-desktop--capability-native-menu-bar (frame)
+  "Return non-nil when FRAME's window system draws its menu bar outside."
+  (eq (lispm-desktop-frame-type frame) 'ns))
+
+(defun lispm-desktop--capability-moved-out-windows (frame)
+  "Return non-nil when windows of FRAME's screen may go out on the screen."
+  (eq (lispm-desktop-frame-type frame) 'ns))
+
+(defconst lispm-desktop--capability-definitions
+  '((system-frame-resize
+     lispm-desktop--capability-system-frame-resize
+     . "the window system resizes frames from their edges only on macOS; drag a frame's edge strips instead")
+    (child-frame-unclipped
+     lispm-desktop--capability-child-frame-unclipped
+     . "Wayland and X11 clip child frames to their parent")
+    (glass
+     lispm-desktop--capability-glass
+     . "glass needs macOS and lispm-desktop-term's module; windows stay opaque")
+    (watch-pointer
+     lispm-desktop--capability-watch-pointer
+     . "Mac OS 9's watch pointer is drawn only on macOS; Emacs's busy pointer is used instead")
+    (standalone-windows
+     lispm-desktop--capability-standalone-windows
+     . "applications open on their own only on macOS")
+    (child-frame-opacity
+     lispm-desktop--capability-child-frame-opacity
+     . "translucent child frames are available only on macOS; dragged icons stay opaque")
+    (eager-text-measure
+     lispm-desktop--capability-eager-text-measure
+     . "measuring styled text before redisplay is unsafe on the NS port")
+    (native-menu-bar
+     lispm-desktop--capability-native-menu-bar
+     . "only macOS draws the menu bar outside the frame")
+    (moved-out-windows
+     lispm-desktop--capability-moved-out-windows
+     . "windows go out on the screen only on macOS for now"))
+  "The platform capabilities the desktop can query.
+Each entry is (FEATURE PREDICATE . REASON): PREDICATE is called with a
+frame and returns non-nil when FEATURE works there; REASON is a string
+saying why it does not when PREDICATE returns nil.")
+
+(defun lispm-desktop-capability (feature &optional frame)
+  "Return what the desktop can do of FEATURE on FRAME.
+The value is a plist (:feature FEATURE :available BOOL :reason REASON).
+REASON is a string saying why FEATURE is unavailable there, or nil
+when it is available.  FEATURE is one of
+`lispm-desktop--capability-definitions'."
+  (let ((entry (assq feature lispm-desktop--capability-definitions)))
+    (unless entry
+      (error "Unknown capability: %S" feature))
+    (let ((available (and (funcall (nth 1 entry) frame) t)))
+      (list :feature feature
+            :available available
+            :reason (unless available (cddr entry))))))
+
+(defun lispm-desktop-capability-available-p (feature &optional frame)
+  "Return non-nil when the desktop can use FEATURE on FRAME."
+  (plist-get (lispm-desktop-capability feature frame) :available))
+
+(defun lispm-desktop-capability-unavailable-reason (feature &optional frame)
+  "Return why FEATURE cannot be used on FRAME, or nil when it can."
+  (plist-get (lispm-desktop-capability feature frame) :reason))
+
+(defun lispm-desktop-capability-table (&optional frame)
+  "Return every capability on FRAME as an alist (FEATURE . PLIST),
+the plist as `lispm-desktop-capability' returns it."
+  (mapcar (lambda (entry)
+            (cons (car entry) (lispm-desktop-capability (car entry) frame)))
+          lispm-desktop--capability-definitions))
+
+(defconst lispm-desktop--scale-caches
+  '(lispm-ui--images lispm-ui--images-lru
+    lispm-ui--sized-images lispm-ui--sized-images-lru
+    lispm-desktop-platinum--frame-text-cache lispm-desktop-platinum--dots
+    lispm-desktop-platinum--placard-images lispm-desktop-platinum--scroll-images
+    lispm-desktop-app-yeetube--images)
+  "Hash tables holding images drawn at the display's scale.")
+
+(defun lispm-desktop-invalidate-scale-caches ()
+  "Forget images and drawings cached for the display's previous scale
+or layout, and the background picture scaled for it."
+  (dolist (name lispm-desktop--scale-caches)
+    (when (and (boundp name) (hash-table-p (symbol-value name)))
+      (clrhash (symbol-value name))))
+  (dolist (name '(lispm-desktop--scaled lispm-desktop-workspaces--images))
+    (when (boundp name)
+      (set name nil))))
+
+(defvar lispm-desktop--degradations nil
+  "Capabilities whose unavailability was already reported, by feature.")
+
+(defun lispm-desktop-note-degradation (feature &optional frame)
+  "Say once in the Console that FEATURE is unavailable on FRAME.
+Return the reason string explaining the degradation, or nil when the
+feature is available."
+  (let ((reason (lispm-desktop-capability-unavailable-reason feature frame)))
+    (when (and reason (not (memq feature lispm-desktop--degradations)))
+      (push feature lispm-desktop--degradations)
+      (when (fboundp 'lispm-desktop-console-report)
+        (lispm-desktop-console-report
+         'note "LispM Desktop"
+         (format "Degraded: %s" reason)
+         (format "Without %s on %s"
+                 feature (or (lispm-desktop-backend frame) 'batch)))))
+    reason))
+
+(defun lispm-desktop--monitors-changed (&rest _)
+  "Forget drawings made for the old scale or layout after a monitor
+configuration change, and redraw the desktop and its windows' frames."
+  (lispm-desktop-invalidate-scale-caches)
+  (when (fboundp 'lispm-desktop-platinum-frames-sync)
+    (lispm-desktop-platinum-frames-sync))
+  (when (fboundp 'lispm-desktop--paint)
+    (lispm-desktop--paint)))
 
 (defun lispm-desktop-graphic-binding (command)
   "Return a key binding running COMMAND, but on a text terminal none.

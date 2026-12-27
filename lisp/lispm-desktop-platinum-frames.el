@@ -33,6 +33,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'svg)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-platinum-controls)
 (require 'lispm-desktop-platinum-icons)
 (require 'lispm-desktop-platinum-placards)
@@ -70,6 +71,11 @@ in `lispm-desktop-platinum-frame-window'.  What shows the window elsewhere,
 as an application's process does, draws it again, its frame with it, now
 that the window stands in one: what the process shows of the window has to
 be of its frame.")
+
+(defvar lispm-desktop-platinum-monitors-changed-functions nil
+  "Functions called with no arguments once the monitors' layout or scale
+changed.  The desktop puts its redraw there, so Platinum needs to know
+nothing of it.")
 
 (defun lispm-desktop-platinum--movable-p (frame)
   "Return non-nil when FRAME moves by its title bar: a child frame, or a
@@ -629,28 +635,67 @@ left out, which spares writing and reading them again."
 (defvar lispm-desktop-platinum--edge-keymaps nil
   "Keymaps for the four frame strips, by edge symbol.")
 
+(defconst lispm-desktop-platinum--corner-zone 16
+  "How many pixels from either end of a top or bottom strip count as a
+corner, widening that edge's drag to the left or right edge too.")
+
+(defun lispm-desktop-platinum--edge-event-x (event outer)
+  "Return EVENT's horizontal place in OUTER's pixels, or nil when unknown.
+The place is taken from the event's own position information, never from
+an absolute screen coordinate: on Wayland a child frame's position and
+the pointer's screen position come from different coordinate spaces, so
+the strip image the event hit is asked how far into it the press was.
+When the event names no image offset, `posn-x-y' in the window is used
+instead."
+  (let* ((posn (event-start event))
+         (object (and posn (posn-object-x-y posn)))
+         (size (and posn (posn-object-width-height posn)))
+         (xy (and posn (posn-x-y posn)))
+         (object-x (and (consp object) (numberp (car object)) (car object)))
+         (x (if (and object-x (consp size) (numberp (car size)))
+                object-x
+              (and (consp xy) (numberp (car xy)) (car xy)))))
+    (when (numberp x)
+      (max 0 (min (frame-pixel-width outer) x)))))
+
+(defun lispm-desktop-platinum--edge-event-y (event outer)
+  "Return EVENT's vertical place in OUTER's pixels, or nil when unknown.
+Like `lispm-desktop-platinum--edge-event-x', the place comes from the
+event's own window coordinates, never from an absolute screen one."
+  (let* ((posn (event-start event))
+         (xy (and posn (posn-x-y posn))))
+    (when (and (consp xy) (numberp (cdr xy)))
+      (max 0 (min (frame-pixel-height outer) (cdr xy))))))
+
 (defun lispm-desktop-platinum--edge-press-edges (event edge)
   "Return the edges to drag when EVENT presses frame strip EDGE.
-A press near either end of a horizontal strip also drags the left or
-right edge, so the strip's corners resize diagonally as Mac OS 9's grow
-box did."
+A press near either end of a top or bottom strip also drags the left or
+right edge, and a press near either end of a left or right strip also
+drags the top or bottom edge, so every strip's corners resize diagonally
+as Mac OS 9's grow box did.  The corner zone is wider than the strips
+are thick, so a corner is easy to hit on Wayland and X11 where the
+window system draws no resize grip of its own: the top strip is only a
+pixel tall, its corners are reached through the side strips."
   (let ((edges (list edge)))
-    (when (memq edge '(top bottom))
-      (let* ((outer (lispm-desktop-platinum-window-outer
-                     (lispm-desktop-platinum-window-frame-p
-                      (window-frame (posn-window (event-start event))))))
-             (absolute (mouse-absolute-pixel-position))
-             (origin (lispm-desktop-platinum-origin (frame-parent outer)))
-             (relative-x (and absolute
-                              (- (car absolute)
-                                 (car (frame-position outer))
-                                 (car origin)))))
-        (when relative-x
-          (let ((corner 12))
+    (when-let* (((memq edge '(top bottom left right)))
+                (posn (event-start event))
+                (outer (and (posn-window posn)
+                            (lispm-desktop-platinum-window-outer
+                             (lispm-desktop-platinum-window-frame-p
+                              (window-frame (posn-window posn)))))))
+      (let ((corner lispm-desktop-platinum--corner-zone))
+        (when (memq edge '(top bottom))
+          (when-let* ((relative-x (lispm-desktop-platinum--edge-event-x event outer)))
             (cond ((<= relative-x corner)
                    (push 'left edges))
                   ((>= relative-x (- (frame-pixel-width outer) corner))
-                   (push 'right edges)))))))
+                   (push 'right edges)))))
+        (when (memq edge '(left right))
+          (when-let* ((relative-y (lispm-desktop-platinum--edge-event-y event outer)))
+            (cond ((<= relative-y corner)
+                   (push 'top edges))
+                  ((>= relative-y (- (frame-pixel-height outer) corner))
+                   (push 'bottom edges)))))))
     edges))
 
 (defun lispm-desktop-platinum--edge-keymap (edge)
@@ -685,11 +730,13 @@ however large the window."
               ;; The line as tall as its images, the font's height aside.
               (newline (propertize "\n" 'line-height t)))
     (cl-flet ((strip (rectangle edge)
-                (propertize " " 'display
-                            (svg-image (apply #'lispm-desktop-platinum--svg-part svg rectangle)
-                                       :ascent 100 :scale 1)
-                            'keymap (unless (lispm-desktop-macos-p)
-                                      (lispm-desktop-platinum--edge-keymap edge))))
+                (let ((pointer (if (memq edge '(left right)) 'hdrag 'nhdrag)))
+                  (propertize " " 'display
+                              (svg-image (apply #'lispm-desktop-platinum--svg-part svg rectangle)
+                                         :ascent 100 :scale 1 :pointer pointer)
+                              'pointer pointer
+                              'keymap (unless (lispm-desktop-macos-p)
+                                        (lispm-desktop-platinum--edge-keymap edge)))))
               (shown-p (rectangle) (and (> (nth 2 rectangle) 0) (> (nth 3 rectangle) 0))))
       (concat (when (shown-p top)
                 (concat (strip top 'top) newline))
@@ -740,7 +787,8 @@ active while FRAME is selected."
            (width (car size))
            (height (cdr size))
            (active (eq frame (selected-frame)))
-           (key (list lispm-ui-palette-generation lispm-ui-look width height active)))
+           (key (list lispm-ui-palette-generation lispm-ui-look width height active
+                      (lispm-desktop-scale-key outer))))
       (unless (and (equal size (frame-parameter outer 'lispm-desktop-platinum-size))
                    ;; Emacs sizes a frame anew to whole lines as its fonts
                    ;; change, as with a theme.
@@ -844,7 +892,10 @@ large as its window and drawn active with it."
   (add-hook 'window-selection-change-functions #'lispm-desktop-platinum-frames-sync)
   (add-hook 'enable-theme-functions #'lispm-desktop-platinum-frames-sync 90)
   (add-hook 'after-delete-frame-functions #'lispm-desktop-platinum-frames-sync)
-  (add-hook 'move-frame-functions #'lispm-desktop-platinum--frame-moved))
+  (add-hook 'move-frame-functions #'lispm-desktop-platinum--frame-moved)
+  (add-hook 'display-monitors-changed-functions
+            (lambda (&rest _)
+              (run-hook-with-args 'lispm-desktop-platinum-monitors-changed-functions))))
 
 ;;;; Moving and growing windows
 ;;
@@ -1069,7 +1120,7 @@ Mac OS 9's patterns did, wherever the line is."
 
 (defun lispm-desktop-platinum--solid-image (width height color)
   "Return an image WIDTH by HEIGHT all in COLOR, for a solid line."
-  (let ((key (list 'solid width height color)))
+  (let ((key (list 'solid width height color (lispm-desktop-scale-key))))
     (or (gethash key lispm-desktop-platinum--dots)
         (let ((rows (make-vector height (make-bool-vector width t))))
           (lispm-desktop-platinum--evict-dots-cache)
@@ -1081,7 +1132,8 @@ Mac OS 9's patterns did, wherever the line is."
 (defun lispm-desktop-platinum--dots-image (width height parity)
   "Return an image of the outline's dots WIDTH by HEIGHT, see
 `lispm-desktop-platinum-dots': the theme's outline over the desktop's colour."
-  (let ((key (list width height parity lispm-ui-palette-generation)))
+  (let ((key (list width height parity lispm-ui-palette-generation
+                   (lispm-desktop-scale-key))))
     (or (gethash key lispm-desktop-platinum--dots)
         (progn
           (lispm-desktop-platinum--evict-dots-cache)
@@ -1179,7 +1231,8 @@ A line with a colour after its five values is drawn solid in it."
                (height (max 1 (if vertical length thickness)))
                (parity (if color 0 (mod (+ x y (car origin) (cdr origin)) 2)))
                (dims (cons width height))
-               (size (list width height parity color lispm-ui-palette-generation)))
+               (size (list width height parity color lispm-ui-palette-generation
+                           (lispm-desktop-scale-key))))
     (lispm-desktop-platinum--keep-thin frame)
     (let ((had-line (frame-parameter frame 'lispm-desktop-platinum-line)))
       (unless (equal size had-line)
@@ -1237,11 +1290,47 @@ from a longer outline are hidden."
 
 (defun lispm-desktop-platinum-origin (parent)
   "Return where PARENT's inside starts on the computer's screen, (X . Y),
-or (0 . 0) when PARENT is nil, the computer's screen itself."
+or (0 . 0) when PARENT is nil, the computer's screen itself.
+On macOS `frame-edges' already places PARENT on the screen; elsewhere a
+child frame's `frame-position' counts from its parent's inside, so the
+positions of the frames up to the root are added together."
   (if (null parent)
       '(0 . 0)
-    (pcase-let ((`(,left ,top . ,_) (frame-edges parent 'native-edges)))
-      (cons left top))))
+    (if (eq (lispm-desktop-frame-type parent) 'ns)
+        (pcase-let ((`(,left ,top . ,_) (frame-edges parent 'native-edges)))
+          (cons left top))
+      (let ((x 0)
+            (y 0)
+            (frame parent))
+        (while frame
+          (pcase-let ((`(,left . ,top) (frame-position frame)))
+            (setq x (+ x (or left 0))
+                  y (+ y (or top 0))))
+          (setq frame (frame-parent frame)))
+        (cons x y)))))
+
+(defun lispm-desktop-platinum-pointer-position ()
+  "Return where the mouse is on the computer's screen, (X . Y) in pixels,
+or nil when it is not known.
+On a pure GTK frame `mouse-pixel-position' reports the pointer within the
+frame under it, and that frame's position within its parent is added for
+every frame up to the root, so the pointer is never compared with an
+absolute screen coordinate from another space.  `mouse-absolute-pixel-position'
+is the fallback when the pointer is over no frame.  Elsewhere it is what
+is returned."
+  (if (lispm-desktop-pgtk-p)
+      (pcase-let ((`(,frame ,x . ,y) (mouse-pixel-position)))
+        (if (and (framep frame) (frame-live-p frame) (numberp x) (numberp y))
+            (let ((current frame))
+              (while (frame-parent current)
+                (pcase-let ((`(,left . ,top) (frame-position current)))
+                  (setq x (+ x (or left 0))
+                        y (+ y (or top 0))
+                        current (frame-parent current))))
+              (pcase-let ((`(,left . ,top) (frame-position current)))
+                (cons (+ x (or left 0)) (+ y (or top 0)))))
+          (mouse-absolute-pixel-position)))
+    (mouse-absolute-pixel-position)))
 
 (defun lispm-desktop-platinum-tty-pointer ()
   "Return where the mouse is on a text terminal, (COLUMN . LINE) counted
@@ -1276,10 +1365,11 @@ TTY scales steps to character cells instead of pixels."
   "Follow the mouse while its button is held, calling STEP with how far it
 has moved from START, (DX . DY) in pixels, whenever that changes.
 POINTER, a function of no arguments, tells where the mouse is, (X . Y),
-or nil when it cannot; by default, on the computer's screen, and on a
-text terminal in cells of its root frame, see
-`lispm-desktop-platinum-tty-pointer'.  START is by default where the
-mouse is when the drag begins.  The mouse is looked at every
+or nil when it cannot; by default, on the computer's screen, see
+`lispm-desktop-platinum-pointer-position', and on a text terminal in
+cells of its root frame, see `lispm-desktop-platinum-tty-pointer'.
+START is by default where the mouse is when the drag begins.  The mouse
+is looked at every
 `lispm-desktop-platinum-drag-interval' seconds; on a text terminal,
 which reports every move from cell to cell, as each move or click comes,
 and only then.
@@ -1294,7 +1384,7 @@ Return or Space confirms."
          (pointer (or pointer
                       (if tty
                           #'lispm-desktop-platinum-tty-pointer
-                        #'mouse-absolute-pixel-position)))
+                        #'lispm-desktop-platinum-pointer-position)))
          (start (or start (funcall pointer) '(0 . 0)))
          (kb-dx 0)
          (kb-dy 0)
@@ -1519,14 +1609,14 @@ Return (LEFT TOP WIDTH HEIGHT) when dragged, (LEFT TOP nil nil) on a click,
                 ((and (eventp ev)
                       (memq (event-basic-type ev) '(mouse-1 mouse-2 mouse-3))
                       (memq 'click (event-modifiers ev)))
-                 (let ((abs-pos (or (mouse-absolute-pixel-position) '(0 . 0))))
+                 (let ((abs-pos (or (lispm-desktop-platinum-pointer-position) '(0 . 0))))
                    (setq done (list (- (car abs-pos) (car origin))
                                     (- (cdr abs-pos) (cdr origin))
                                     nil nil)))))))
       (message nil)
       (if (not (eq done 'mouse))
           done
-        (let* ((start (or (mouse-absolute-pixel-position) '(0 . 0)))
+        (let* ((start (or (lispm-desktop-platinum-pointer-position) '(0 . 0)))
                (sx (- (car start) (car origin)))
                (sy (- (cdr start) (cdr origin)))
                (rect (lambda (delta)

@@ -161,7 +161,7 @@ It takes no focus and hooks run for new frames do not see it."
 (defun lispm-desktop-platinum--scroll-image (height thumb active)
   "Return cached scroll bar SVG image for HEIGHT, THUMB and ACTIVE state."
   (let ((key (list lispm-ui-palette-generation (bound-and-true-p lispm-ui-look)
-                   height thumb active)))
+                   height thumb active (lispm-desktop-scale-key))))
     (or (gethash key lispm-desktop-platinum--scroll-images)
         (progn
           (when (>= (hash-table-count lispm-desktop-platinum--scroll-images) 64)

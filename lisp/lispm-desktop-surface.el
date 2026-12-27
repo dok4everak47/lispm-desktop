@@ -665,7 +665,7 @@ made again, larger."
   (let* ((file (or file (lispm-desktop-picture-file-p)))
          (time (file-attribute-modification-time (file-attributes file))))
     (pcase-let* ((`(,picture-width . ,picture-height) (lispm-desktop--picture-size file))
-                 (density (if (fboundp 'frame-scale-factor) (frame-scale-factor) 1))
+                 (density (lispm-desktop-scale-factor))
                  (position (or lispm-desktop--picture-position lispm-desktop-picture-position))
                  (factor (* density (funcall (if (eq position 'fit) #'min #'max)
                                              (/ width (float picture-width))
@@ -1048,6 +1048,7 @@ left blank, for the image to lie on."
       (list width height
             (and edges (cons (car edges) (cadr edges)))
             (display-images-p)
+            (lispm-desktop-scale-key (window-frame window))
             lispm-ui-palette-generation
             lispm-desktop-look
             lispm-desktop-color
@@ -1347,20 +1348,26 @@ would land back on the icon's own cell."
 (defun lispm-desktop--copy-frames (icon label window)
   "Return the dragged copy of ICON over LABEL, over the desktop in WINDOW,
 hidden: (ICON . NAME), a borderless frame each, see
-`lispm-desktop--copy-svgs', translucent as a whole, as no part of a child
-frame can be clear.  Two frames hold no more than the icon and its name,
-so the copy paints no piece of the desktop over the icons and windows it
-passes."
-  (let ((parent (window-frame window))
-        (svgs (lispm-desktop--copy-svgs icon label)))
+`lispm-desktop--copy-svgs', translucent as a whole where child frames
+may be translucent, as no part of a child frame can be clear.  Two frames
+hold no more than the icon and its name, so the copy paints no piece of
+the desktop over the icons and windows it passes."
+  (let* ((parent (window-frame window))
+         (svgs (lispm-desktop--copy-svgs icon label))
+         (translucent (lispm-desktop-capability-available-p 'child-frame-opacity parent)))
+    (unless translucent
+      (lispm-desktop-note-degradation 'child-frame-opacity parent))
     (cl-flet ((make (svg)
                 (let* ((frame (lispm-ui-popup-make-frame parent))
                        (image (create-image svg 'svg t :scale 1 :ascent 100
                                             :base-uri default-directory))
                        (size (image-size image t)))
-                  (modify-frame-parameters frame `((child-frame-border-width . 0)
-                                                   (background-color . ,(lispm-desktop--color))
-                                                   (alpha . ,lispm-desktop-drag-opacity)))
+                  (modify-frame-parameters
+                   frame
+                   `((child-frame-border-width . 0)
+                     (background-color . ,(lispm-desktop--color))
+                     ,@(when translucent
+                         `((alpha . ,lispm-desktop-drag-opacity)))))
                   (lispm-ui-popup-fill frame (propertize " " 'display image))
                   (lispm-ui-popup-set-size frame (car size) (cdr size))
                   frame)))
@@ -2045,6 +2052,7 @@ the Trash is looked at every few seconds."
   (add-hook 'lispm-desktop-language-changed-hook #'lispm-desktop--paint)
   (add-hook 'lispm-desktop-look-changed-hook #'lispm-desktop--paint)
   (add-hook 'lispm-desktop-platinum-coach-mark-functions #'lispm-desktop--coach-mark-changed)
+  (add-hook 'lispm-desktop-platinum-monitors-changed-functions #'lispm-desktop--monitors-changed)
   (add-hook 'window-setup-hook #'lispm-desktop-activate 95))
 
 (provide 'lispm-desktop-surface)

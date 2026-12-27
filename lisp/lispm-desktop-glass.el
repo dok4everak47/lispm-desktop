@@ -48,12 +48,14 @@
 
 ;;; Code:
 
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-look)
 (require 'lispm-ui-frp)
 
 (declare-function lispm-desktop-term-load "lispm-desktop-term" ())
 (declare-function lispm-desktop-term-module-glass-apply "lispm-desktop-term-module" (address gain))
 (declare-function lispm-desktop-term-module-glass-clear "lispm-desktop-term-module" (address))
+(declare-function lispm-desktop-console-report "lispm-desktop-console" (severity source message &optional details))
 
 (defcustom lispm-desktop-glass t
   "Non-nil lets a look of glass make its windows see-through where they
@@ -90,6 +92,7 @@ a look of glass is in use.")
 (defun lispm-desktop-glass--module-p ()
   "Return non-nil when lispm-desktop-term's module can draw glass."
   (and (eq (window-system) 'ns)
+       (lispm-desktop-capability-available-p 'glass)
        (fboundp 'lispm-desktop-term-load)
        (lispm-desktop-term-load)
        (fboundp 'lispm-desktop-term-module-glass-apply)))
@@ -116,8 +119,14 @@ which draws the desktop, and the outlines a window moves by stay opaque."
        t))
 
 (defun lispm-desktop-glass-update ()
-  "Make the frames glass that the look's glass covers, and the others opaque."
-  (when (lispm-desktop-glass--module-p)
+  "Make the frames glass that the look's glass covers, and the others opaque.
+Where glass is unavailable, say so in the Console once and leave the
+windows opaque."
+  (if (not (lispm-desktop-glass--module-p))
+      (progn
+        (when (lispm-desktop-glass-gain)
+          (lispm-desktop-note-degradation 'glass))
+        nil)
     (let ((gain (lispm-desktop-glass-gain)))
       (dolist (frame (frame-list))
         (when-let* ((address (lispm-desktop-glass-address frame)))
@@ -144,7 +153,7 @@ glass is in use."
   (when (timerp lispm-desktop-glass--timer)
     (cancel-timer lispm-desktop-glass--timer)
     (setq lispm-desktop-glass--timer nil))
-  (when (lispm-desktop-glass-gain)
+  (when (and (lispm-desktop-glass-gain) (lispm-desktop-glass--module-p))
     (setq lispm-desktop-glass--timer
           (run-with-idle-timer lispm-desktop-glass-idle t #'lispm-desktop-glass-update)))
   (lispm-desktop-glass-update))

@@ -631,7 +631,7 @@ item chosen once the module is let go; return the item, or nil."
   "Follow the mouse dragging the tab: the modules shown follow it, the tab
 going away from the strip's edge showing more.  A click that does not
 drag collapses the strip."
-  (let* ((start (car (mouse-absolute-pixel-position)))
+  (let* ((start (car (or (lispm-desktop-platinum-pointer-position) '(0 . 0))))
          (count (length (lispm-desktop-strip--modules)))
          (from (lispm-desktop-strip--shown count))
          (step (lispm-desktop-platinum-strip-segment-width 'module))
@@ -639,7 +639,8 @@ drag collapses the strip."
          (moved nil))
     (track-mouse
       (while (mouse-movement-p (let ((echo-keystrokes 0)) (read-event)))
-        (let ((dx (* away (- (car (mouse-absolute-pixel-position)) start))))
+        (let ((dx (* away (- (car (or (lispm-desktop-platinum-pointer-position) '(0 . 0)))
+                             start))))
           (when (lispm-ui-modal-moved-p (cons dx 0)) (setq moved t))
           (let ((shown (max 1 (min count (+ from (round dx step))))))
             (unless (= shown (lispm-desktop-strip--shown count))
@@ -688,7 +689,9 @@ Return non-nil when it moved."
          (moved (lambda (delta)
                   (lispm-desktop-strip--moved
                    bounds start
-                   (cons (- (car (mouse-absolute-pixel-position)) (car origin)) (cdr delta)))))
+                   (cons (- (car (or (lispm-desktop-platinum-pointer-position) '(0 . 0)))
+                            (car origin))
+                         (cdr delta)))))
          (result
           (unwind-protect
               (lispm-desktop-platinum-track

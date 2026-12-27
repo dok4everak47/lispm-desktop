@@ -50,6 +50,7 @@
 ;;; Code:
 
 (require 'seq)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-platinum-pointer)
 
 (declare-function lispm-desktop-term-load "lispm-desktop-term" ())
@@ -57,6 +58,7 @@
                   (frames hot-x hot-y interval))
 (declare-function lispm-desktop-term-module-cursor-loading "lispm-desktop-term-module" (flag))
 (declare-function lispm-desktop-term-module-cursor-busy-delay "lispm-desktop-term-module" (seconds))
+(declare-function lispm-desktop-console-report "lispm-desktop-console" (severity source message &optional details))
 
 (defvar x-hourglass-pointer-shape)
 (defvar x-pointer-watch)
@@ -79,7 +81,8 @@ being on the Mac's display.  On a text terminal, where the module runs
 the terminals all the same, there is no pointer to draw."
   (and (featurep 'lispm-desktop-term-module)
        (fboundp 'lispm-desktop-term-module-cursor-define)
-       (eq window-system 'ns)))
+       (eq window-system 'ns)
+       (lispm-desktop-capability-available-p 'watch-pointer)))
 
 (defun lispm-desktop-loading-in-front-p (where)
   "Return non-nil when WHERE is in front.
@@ -190,10 +193,12 @@ when it is built; under X, Emacs shows its own busy pointer as X's watch."
   (add-variable-watcher 'hourglass-delay #'lispm-desktop-loading--busy-changed)
   (when (and (eq window-system 'x) (boundp 'x-pointer-watch))
     (setq x-hourglass-pointer-shape x-pointer-watch))
-  (with-eval-after-load 'lispm-desktop-term-module
-    (lispm-desktop-loading--start-module))
   (when (eq window-system 'ns)
-    (lispm-desktop-term-load)))
+    (lispm-desktop-term-load))
+  (unless (lispm-desktop-loading--module-p)
+    (lispm-desktop-note-degradation 'watch-pointer (selected-frame)))
+  (with-eval-after-load 'lispm-desktop-term-module
+    (lispm-desktop-loading--start-module)))
 
 (provide 'lispm-desktop-loading)
 ;;; lispm-desktop-loading.el ends here

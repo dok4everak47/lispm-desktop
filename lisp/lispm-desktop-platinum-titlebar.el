@@ -35,6 +35,7 @@
 (require 'subr-x)
 (require 'svg)
 (require 'lispm-desktop-platinum-frames)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-i18n)
 
 (declare-function tabspaces--buffer-list "tabspaces" (&optional frame tabnum))
@@ -353,9 +354,7 @@ borderless resizable window on macOS 27, as an undecorated frame is; see
   "Return non-nil when the window system resizes FRAME from its corners, see
 `lispm-desktop-platinum-resize-corners': FRAME is undecorated, on macOS,
 and not full screen, which Emacs shows in a window that does not resize."
-  (and (eq (framep frame) 'ns)
-       (frame-parameter frame 'undecorated)
-       (not (memq (frame-parameter frame 'fullscreen) '(fullboth fullscreen)))))
+  (lispm-desktop-capability-available-p 'system-frame-resize frame))
 
 (defun lispm-desktop-platinum--box-margins (frame-width frame-height left right top)
   "Return how far in from its ends a title bar stands the boxes nearest

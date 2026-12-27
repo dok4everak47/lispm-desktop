@@ -436,7 +436,7 @@ On the NS port, measuring freshly inserted styled text in a child frame
 can enter face_for_font before redisplay has completed.  Keep the guide
 usable with a fixed height and normal wrapping on that port."
   (and (window-live-p window)
-       (not (eq (window-system (window-frame window)) 'ns))))
+       (lispm-desktop-capability-available-p 'eager-text-measure (window-frame window))))
 
 (defun lispm-desktop-guide--ns-height (frame)
   "Return a conservative guide height for the NS port.

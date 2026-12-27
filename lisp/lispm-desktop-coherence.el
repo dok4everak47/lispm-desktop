@@ -74,6 +74,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'lispm-desktop-apps)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-i18n)
 (require 'lispm-ui-field)
 
@@ -118,7 +119,7 @@ others are not known to."
           ((not (display-graphic-p screen)) (lispm-desktop-tr "the desktop is on a text terminal"))
           ((and (eq (framep screen) 'x) (bound-and-true-p exwm-wm-mode))
            (lispm-desktop-tr "Emacs manages this display's windows itself"))
-          ((not (eq (framep screen) 'ns))
+          ((not (lispm-desktop-capability-available-p 'moved-out-windows screen))
            (lispm-desktop-tr "windows go out on the screen only on macOS for now")))))
 
 (defun lispm-desktop-coherence-available-p (&optional screen)

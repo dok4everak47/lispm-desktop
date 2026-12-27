@@ -51,6 +51,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'svg)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-look)
 (require 'lispm-desktop-platinum-controls)
 (require 'lispm-desktop-i18n)
@@ -94,7 +95,8 @@ out.")
 (defun lispm-desktop-platinum--placard-image (key draw)
   "Return the placard image of KEY, calling DRAW to make its SVG the first
 time.  The image keeps the SVG's width as :lispm-desktop-platinum-width."
-  (let ((key (cons (cons lispm-ui-palette-generation lispm-desktop-look) key)))
+  (let ((key (cons (cons lispm-ui-palette-generation lispm-desktop-look)
+                   (cons (lispm-desktop-scale-key) key))))
     (or (gethash key lispm-desktop-platinum--placard-images)
         (progn
           (when (> (hash-table-count lispm-desktop-platinum--placard-images) 256)

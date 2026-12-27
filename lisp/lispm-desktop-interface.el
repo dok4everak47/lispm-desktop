@@ -34,6 +34,7 @@
 (require 'thingatpt)
 (require 'url-util)
 (require 'lispm-desktop-platinum)
+(require 'lispm-desktop-core)
 (require 'lispm-desktop-i18n)
 (require 'lispm-desktop-tty-images)
 
@@ -281,7 +282,7 @@ Mac OS Emacs (NS) puts it at the top of the screen; on X or a text
 terminal it would be a second bar inside the frame, above the Platinum
 menu bar."
   (let ((frame (or frame (selected-frame))))
-    (when (and (not (eq (framep frame) 'ns))
+    (when (and (not (lispm-desktop-capability-available-p 'native-menu-bar frame))
                (or (display-graphic-p frame) (lispm-desktop-tty-p frame)))
       (set-frame-parameter frame 'menu-bar-lines 0))))
 
