@@ -70,6 +70,7 @@
 (require 'lispm-desktop-store-installer)
 
 (declare-function lispm-desktop-tr "lispm-desktop-i18n" (message &rest args))
+(declare-function lispm-finder-choose-file "lispm-finder-choose" (&rest keys))
 (declare-function package-desc-archive-location "package" (desc))
 
 (defun lispm-desktop-deps--tr (message &rest args)
@@ -99,7 +100,7 @@ while LispM Kit, which translates them, is being installed."
            ;; Agent owns project views, built-in spatial Office renderer, and contextual code-region actions.
            :needs "lispm-agents-work" :version "0.27.0")
     (lispm-browser :url "https://github.com/LispMachineLab/lispm-browser" :checkout "lispm-browser"
-                   :lisp-dir "lisp" :version "0.4.3")
+                   :lisp-dir "lisp" :version "0.5.0")
     (lispm-kernel :url "https://github.com/LispMachineLab/lispm-kernel" :checkout "lispm-kernel"
                   :monorepo-dir "runtime/kernel/lisp" :lisp-dir "lisp"
                   :needs "lispm-exec")
@@ -176,6 +177,7 @@ of a LispM project the user keeps, or a project of the desktop's here
 without installing, see `lispm-desktop-deps-present-p'."
   (seq-remove (lambda (dep)
                 (or (eq (car dep) 'emacs)
+                    (and (eq system-type 'windows-nt) (eq (car dep) 'eat))
                     (package-installed-p (car dep) (cadr dep))
                     (locate-library (concat (symbol-name (car dep)) ".el") t)
                     (and (assq (car dep) lispm-desktop-deps)
@@ -1012,8 +1014,10 @@ anything else is an error saying what to update."
                 (error "LispM Auth client archive SHA256 mismatch"))
               (with-temp-buffer
                 (set-buffer-multibyte nil)
-                (let ((coding-system-for-read 'no-conversion))
-                  (unless (zerop (call-process "tar" nil (current-buffer) nil "-xOf" archive
+                (let ((coding-system-for-read 'no-conversion)
+                      (default-directory (file-name-directory archive)))
+                  (unless (zerop (call-process "tar" nil (current-buffer) nil "-xOf"
+                                              (file-name-nondirectory archive)
                                               (format "lispm-auth-client-%s/lispm-auth.el"
                                                       lispm-desktop-deps-auth-version)))
                     (error "Cannot read LispM Auth client archive")))
@@ -1075,6 +1079,8 @@ anything else is an error saying what to update."
      ((and (not main) checkout) (add-to-list 'load-path checkout))
      (t (lispm-desktop-deps--auth-install)))))
 
+(defvar lispm-ui-choose-file-function)
+
 (defun lispm-desktop-deps-ensure (feature)
   "Make FEATURE, a project of `lispm-desktop-deps', loadable.
 A copy already on `load-path' is used as it is; else a checkout beside the
@@ -1088,6 +1094,28 @@ its :version, is brought up to date, see `lispm-desktop-deps--catch-up'."
   (pcase-let* ((spec (alist-get feature lispm-desktop-deps))
                (`(,url ,checkout ,lisp) (list (plist-get spec :url) (plist-get spec :checkout)
                                               (plist-get spec :lisp-dir))))
+    (when-let* ((bundled (plist-get spec :bundled-dir))
+                (bundled-dir
+                 (seq-find #'file-directory-p
+                           (list (expand-file-name bundled lispm-desktop-deps--directory)
+                                 (expand-file-name (concat "../" bundled)
+                                                   lispm-desktop-deps--directory)))))
+      ;; Always prefer the desktop's bundled component (e.g. `builtin/finder'
+      ;; or monorepo `../builtin/finder') over an older copy shipped in
+      ;; another package such as `lispm-ui' 0.14.5.
+      (setq load-path (cons bundled-dir (delete bundled-dir load-path)))
+      (when (and (eq feature 'lispm-finder)
+                 (featurep 'lispm-finder)
+                 (not (fboundp 'lispm-finder-choosing-p)))
+        ;; If an older `lispm-finder' (e.g. from `lispm-ui' 0.14.5) was already
+        ;; loaded before `lispm-desktop-deps-ensure', reload the bundled copy so
+        ;; its public accessors are available without clobbering a custom chooser.
+        (let* ((had-chooser (boundp 'lispm-ui-choose-file-function))
+               (saved-chooser (and had-chooser lispm-ui-choose-file-function)))
+          (load (expand-file-name "lispm-finder" bundled-dir) nil t)
+          (when (and had-chooser
+                     (not (eq saved-chooser #'lispm-finder-choose-file)))
+            (setq lispm-ui-choose-file-function saved-chooser)))))
     (when-let* ((monorepo (lispm-desktop-deps--monorepo-dir feature))
                 (existing (lispm-desktop-deps--locate-main feature spec))
                 ((lispm-desktop-deps--clean-elpa-p existing))
@@ -1139,6 +1167,14 @@ its :version, is brought up to date, see `lispm-desktop-deps--catch-up'."
                  (format "Updating component: %s…" feature))
                 (lispm-desktop-deps--catch-up main spec))
             (display-warning 'lispm-desktop behind :warning))))
+      ;; UI 0.17 keeps Kit and the other libraries under src/.  Expose
+      ;; them for early startup and batch tools without loading the UI.
+      (when (eq feature 'lispm-ui)
+        (let ((src (expand-file-name "src" (file-name-directory main))))
+          (when (file-directory-p src)
+            (dolist (dir (directory-files src t "\\`[^.]"))
+              (when (file-directory-p dir)
+                (add-to-list 'load-path dir))))))
       (when-let* ((missing (lispm-desktop-deps--requirements main)))
         (lispm-desktop-deps--notify-progress
          (format "Preparing: %s" feature)

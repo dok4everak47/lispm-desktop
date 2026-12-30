@@ -4,10 +4,13 @@ EMACS ?= emacs
 LISPM_BROWSER ?= ../lispm-browser/lisp
 # lisp/ of lispm-agent, whose editor's agents the desktop draws.
 LISPM_AGENT ?= ../lispm-agent/lisp
+# MCP-backed forms use the Agent test dependency when available.
+MCP_LOAD = $(addprefix -L ,$(wildcard $(LISPM_AGENT)/../.deps/mcp-*/))
 # LispM UI (including Kit, Finder, and Prebuilt), with which the desktop draws
 # forms, translates words, and manages files: a checkout beside this one by
 # default, as lispm-desktop-deps.el looks for it.
 LISPM_UI ?= ../lispm-ui
+LISPM_UI_LOAD = -L $(LISPM_UI) $(foreach dir,$(wildcard $(LISPM_UI)/src/*),-L $(dir))
 # lispm-stickies, whose notes the desktop shows: bundled under builtin/stickies.
 LISPM_STICKIES ?= builtin/stickies
 # lispm-auth, whose store the desktop opens at the first start: under
@@ -17,6 +20,10 @@ LISPM_AUTH ?= ../lispm-auth
 # lispm-local-http, lispm-websocket) and the kernel client.
 LISPM_KERNEL ?= ../lispm-kernel/lisp
 STICKIES = $(if $(wildcard $(LISPM_STICKIES)/lispm-stickies.el),-L $(LISPM_STICKIES))
+LISPM_FINDER_DIR := $(if $(wildcard builtin/finder/lispm-finder.el),builtin/finder,$(if $(wildcard ../builtin/finder/lispm-finder.el),../builtin/finder,))
+FINDER_LOAD = $(if $(LISPM_FINDER_DIR),-L $(LISPM_FINDER_DIR))
+FINDER_SOURCES = $(if $(LISPM_FINDER_DIR),$(wildcard $(LISPM_FINDER_DIR)/*.el))
+FINDER_ELCS = $(if $(LISPM_FINDER_DIR),$(LISPM_FINDER_DIR)/*.elc)
 # Package workflow tests must never discover the user's installed packages.
 TEST_PROFILE = --eval '(setq user-emacs-directory (file-name-as-directory (make-temp-file "lispm-desktop-test-profile-" t)) package-user-dir (expand-file-name "elpa" user-emacs-directory) package-directory-list nil package-alist nil)'
 BENCH_REPEATS ?= 4
@@ -30,19 +37,25 @@ BENCH_OUTPUT ?= docs/frp-csp-benchmark.json
 test:
 	$(EMACS) -Q --batch $(TEST_PROFILE) --eval '(setq native-comp-enable-subr-trampolines nil)' \
 	  --eval "(setq lispm-desktop-term-module-source 'build)" \
-	  -L lisp -L builtin/finder -L $(LISPM_UI) -L $(LISPM_KERNEL) -L $(LISPM_BROWSER) -L $(LISPM_AGENT) -L $(LISPM_AUTH) $(STICKIES) -l test/lispm-desktop-test.el \
+	  -L lisp $(FINDER_LOAD) $(LISPM_UI_LOAD) -L $(LISPM_KERNEL) -L $(LISPM_BROWSER) -L $(LISPM_AGENT) $(MCP_LOAD) -L $(LISPM_AUTH) $(STICKIES) -l test/lispm-desktop-test.el \
 	  -l test/lispm-desktop-installer-screen-test.el \
 	  -l test/lispm-desktop-deps-refresh-test.el \
 	  -l test/lispm-desktop-store-defaults-test.el \
 	  -l test/lispm-desktop-store-dependency-test.el \
 	  -l test/lispm-desktop-update-safety-test.el \
+	  -l test/lispm-desktop-watchdog-test.el \
 	  -l test/lispm-desktop-app-manager-test.el \
 	  -l test/lispm-desktop-auth-test.el \
 	  -l test/lispm-desktop-documents-test.el \
 	  -l test/lispm-desktop-preview-test.el \
 	  -l test/lispm-desktop-bundles-test.el \
 	  -l test/lispm-desktop-split-compat-test.el \
+	  -l test/lispm-desktop-welcome-test.el \
+	  -l test/lispm-desktop-pointer-interaction-test.el \
+	  -l test/lispm-desktop-sidebar-interaction-test.el \
+	  -l test/lispm-desktop-early-test.el \
 	  -l test/lispm-desktop-agent-optional-test.el \
+	  -l test/lispm-desktop-boundaries-test.el \
 	  -l test/lispm-desktop-platinum-edge-test.el \
 	  -f ert-run-tests-batch-and-exit
 	EMACS="$(EMACS)" sh test/install-update-safety.sh
@@ -51,15 +64,15 @@ test:
 # no longer gives; the tests fail on either.
 i18n:
 	$(EMACS) -Q --batch $(TEST_PROFILE) --eval '(setq native-comp-enable-subr-trampolines nil)' \
-	  -L lisp -L $(LISPM_UI) -L $(LISPM_KERNEL) -L $(LISPM_BROWSER) -L $(LISPM_AGENT) -l test/lispm-desktop-test.el \
+	  -L lisp $(LISPM_UI_LOAD) -L $(LISPM_KERNEL) -L $(LISPM_BROWSER) -L $(LISPM_AGENT) -l test/lispm-desktop-test.el \
 	  -f lispm-desktop-test-report-catalogs
 
 # A check: the .elc files are removed again, as they would shadow the
 # sources of a checkout Emacs loads from.
 compile:
-	$(EMACS) -Q --batch --eval '(package-initialize)' --eval '(setq byte-compile-error-on-warn t)' -L lisp -L $(LISPM_UI) -L $(LISPM_KERNEL) -L $(LISPM_BROWSER) -L $(LISPM_AGENT) -L $(LISPM_AUTH) \
-	  -f batch-byte-compile lisp/*.el bench/*.el; \
-	status=$$?; rm -f lisp/*.elc bench/*.elc $(LISPM_UI)/*.elc $(LISPM_BROWSER)/*.elc $(LISPM_AGENT)/*.elc; exit $$status
+	$(EMACS) -Q --batch --eval '(package-initialize)' --eval '(setq byte-compile-error-on-warn t)' -L lisp $(FINDER_LOAD) $(LISPM_UI_LOAD) -L $(LISPM_KERNEL) -L $(LISPM_BROWSER) -L $(LISPM_AGENT) -L $(LISPM_AUTH) \
+	  -f batch-byte-compile lisp/*.el $(FINDER_SOURCES) bench/*.el; \
+	status=$$?; rm -f lisp/*.elc $(FINDER_ELCS) bench/*.elc $(LISPM_UI)/*.elc $(LISPM_BROWSER)/*.elc $(LISPM_AGENT)/*.elc; exit $$status
 
 bench:
 	python3 scripts/bench-frp-csp.py --emacs $(EMACS) --repeats $(BENCH_REPEATS) \

@@ -30,6 +30,9 @@
 
 (require 'ert)
 (require 'lispm-desktop-deps)
+;; Direct batch invocations (including Windows) may only have the UI root.
+(unless (locate-library "lispm-kit-i18n-check")
+  (lispm-desktop-deps-ensure 'lispm-ui))
 (require 'lispm-kit-i18n-check)
 ;; lispm-agent is on the load path, used as it is: what its package
 ;; requires is for LispM's own agents, which no test runs.
@@ -1991,6 +1994,164 @@ as a check box does, without waiting for Apply."
             (widget-apply-action (widget-at (- (point) 2)))
             (should (equal saved '(lispm-desktop-kernel))))
         (kill-buffer)))))
+
+(ert-deftest lispm-desktop-test-kernel-experimental-plan-launch-and-recovery ()
+  "Experimental Plan IR respects inherit/nil/t, binds launch preference,
+reconciles state from handshake, falls back on env-injection errors,
+drains pending responses before exit refresh, and clears state on stop."
+  (let* ((lispm-desktop-kernel t)
+         (orig-featurep (symbol-function 'featurep))
+         (lispm-desktop-kernel--plan-launched-rt nil)
+         (lispm-desktop-kernel--plan-launched-want nil)
+         (lispm-desktop-kernel--plan-launched-env nil)
+         (lispm-desktop-kernel--plan-launched-fallback nil)
+         (lispm-desktop-kernel--plan-launched-at nil)
+         (lispm-desktop-kernel--plan-observed-rt nil)
+         (lispm-desktop-kernel--plan-observed-state nil)
+         (lispm-desktop-kernel--plan-observed-want nil)
+         (lispm-desktop-kernel--plan-observed-env nil)
+         (cur-rt nil)
+         (rt-live nil)
+         (rt-exited nil)
+         (rt-pending nil)
+         (rt-hello nil)
+         (hook-ok t)
+         (api-ok t)
+         (refreshes 0)
+         (seen-flags '()))
+    (unless (get 'lispm-kernel-state-error 'error-conditions)
+      (define-error 'lispm-kernel-state-error "Kernel state error"))
+    (dlet ((lispm-desktop-kernel-experimental-plan 'inherit)
+           (lispm-kernel-experimental-plan t))
+      (let ((process-environment
+             (cl-remove-if (lambda (e) (string-prefix-p "LISPM_KERNEL_EXPERIMENTAL_PLAN=" e))
+                           (copy-sequence process-environment))))
+        (cl-letf (((symbol-function 'lispm-desktop-kernel--on-p) (lambda () t))
+                  ((symbol-function 'lispm-desktop-kernel--schedule-settings-refresh)
+                   (lambda () (setq refreshes (1+ refreshes))))
+                  ((symbol-function 'lispm-desktop-kernel--client-start-hook-p) (lambda () hook-ok))
+                  ((symbol-function 'lispm-desktop-kernel--client-plan-api-p) (lambda () api-ok))
+                  ((symbol-function 'lispm-desktop-kernel--client-native-plan-p) (lambda () t))
+                  ((symbol-function 'featurep)
+                   (lambda (feature &optional subfeature)
+                     (or (eq feature 'lispm-kernel)
+                         (funcall orig-featurep feature subfeature))))
+                  ((symbol-function 'lispm-kernel-desktop-peek-runtime) (lambda () cur-rt))
+                  ((symbol-function 'lispm-kernel-runtime-p) (lambda (x) (eq x cur-rt)))
+                  ((symbol-function 'lispm-kernel-live-p) (lambda (_rt) rt-live))
+                  ((symbol-function 'lispm-kernel-pending-p) (lambda (_rt) rt-pending))
+                  ((symbol-function 'lispm-kernel-runtime-exited) (lambda (_rt) rt-exited))
+                  ((symbol-function 'lispm-kernel-runtime-hello) (lambda (_rt) rt-hello)))
+          ;; 1. inherit follows client value; explicit nil/t override it.
+          (should (eq (lispm-desktop-kernel-experimental-plan-effective-p) t))
+          (setq lispm-desktop-kernel-experimental-plan nil)
+          (should-not (lispm-desktop-kernel-experimental-plan-effective-p))
+          (setq lispm-desktop-kernel-experimental-plan t)
+          (should (eq (lispm-desktop-kernel-experimental-plan-effective-p) t))
+          ;; 2. Pending before handshake, active once hello advertises :experimental-plan.
+          (setq cur-rt (list 'rt-1) rt-live t rt-exited nil rt-pending nil rt-hello nil refreshes 0)
+          (lispm-desktop-kernel--around-start-runtime
+           (lambda (_p) (push lispm-kernel-experimental-plan seen-flags) cur-rt)
+           "lispm-kernel")
+          (should (equal (car seen-flags) t))
+          (should (= refreshes 1))
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'pending))
+          (setq rt-hello '(:features (:experimental-plan)))
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'active))
+          ;; Toggling preference off while running reports restart-needed.
+          (setq lispm-desktop-kernel-experimental-plan nil)
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed))
+          ;; Older client without launch hook sees launcher-forced for explicit override,
+          ;; but restart-needed when inheriting a native client default.
+          (setq hook-ok nil api-ok nil)
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'launcher-forced))
+          (let ((lispm-kernel-experimental-plan nil))
+            (setq lispm-desktop-kernel-experimental-plan 'inherit)
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed)))
+          (setq hook-ok t api-ok t lispm-desktop-kernel-experimental-plan t)
+          ;; 3. Handshake without :experimental-plan after requesting it -> not-activated.
+          (setq cur-rt (list 'rt-2) rt-live t rt-exited nil rt-hello '(:features ()))
+          (lispm-desktop-kernel--around-start-runtime
+           (lambda (_p) (push lispm-kernel-experimental-plan seen-flags) cur-rt)
+           "lispm-kernel")
+          (should (equal (car seen-flags) t))
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'not-activated))
+          ;; 4. Env-forced at launch -> env var removed while running -> restart-needed;
+          ;; failed ambient opt-in + new Desktop opt-in -> restart-needed;
+          ;; and env var added after unflagged launch -> restart-needed.
+          (setq lispm-desktop-kernel-experimental-plan nil
+                cur-rt (list 'rt-env) rt-live t rt-exited nil
+                rt-hello '(:features (:experimental-plan)))
+          (let ((process-environment (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)))
+            (lispm-desktop-kernel--around-start-runtime (lambda (_p) cur-rt) "lispm-kernel")
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'env-forced)))
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed))
+          (setq cur-rt (list 'rt-env-fail) rt-hello '(:features ()))
+          (let ((process-environment (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)))
+            (lispm-desktop-kernel--around-start-runtime (lambda (_p) cur-rt) "lispm-kernel")
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'not-activated))
+            (setq lispm-desktop-kernel-experimental-plan t)
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed)))
+          (setq lispm-desktop-kernel-experimental-plan nil
+                cur-rt (list 'rt-env-add) rt-hello '(:features ()))
+          (lispm-desktop-kernel--around-start-runtime (lambda (_p) cur-rt) "lispm-kernel")
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'off))
+          (let ((process-environment (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)))
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed)))
+          ;; Turning off a managed opt-in while env is also set prompts restart first.
+          (setq lispm-desktop-kernel-experimental-plan t
+                cur-rt (list 'rt-env-managed) rt-hello '(:features (:experimental-plan)))
+          (let ((process-environment (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)))
+            (lispm-desktop-kernel--around-start-runtime (lambda (_p) cur-rt) "lispm-kernel")
+            (setq lispm-desktop-kernel-experimental-plan nil)
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed)))
+          ;; Unmanaged client without start hook distinguishes post-launch env opt-in
+          ;; (restart-needed) from an already-present failed ambient opt-in (not-activated).
+          (setq lispm-desktop-kernel-experimental-plan nil
+                hook-ok nil api-ok nil
+                cur-rt (list 'rt-unmanaged-post) rt-hello '(:features ()))
+          (should (eq (lispm-desktop-kernel-experimental-plan-state) 'off))
+          (let ((process-environment (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)))
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'restart-needed)))
+          (setq cur-rt (list 'rt-unmanaged) rt-hello '(:features ()))
+          (let ((process-environment (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)))
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'not-activated)))
+          (setq hook-ok t api-ok t lispm-desktop-kernel-experimental-plan t)
+          ;; 5. Sync env-injection error falls back and reports launcher-blocked;
+          ;; unrelated state errors still propagate.
+          (let ((attempts 0))
+            (setq cur-rt (list 'rt-3) rt-live t rt-exited nil rt-hello '(:features ()))
+            (lispm-desktop-kernel--around-start-runtime
+             (lambda (_p)
+               (setq attempts (1+ attempts))
+               (if lispm-kernel-experimental-plan
+                   (signal 'lispm-kernel-state-error
+                           (list "Cannot inject LISPM_KERNEL_EXPERIMENTAL_PLAN into env -i command: x"))
+                 cur-rt))
+             (list "env" "-i" "lispm-kernel"))
+            (should (= attempts 2))
+            (should (eq lispm-desktop-kernel--plan-launched-fallback 'launcher-blocked))
+            (should (eq (lispm-desktop-kernel-experimental-plan-state) 'launcher-blocked))
+            (should-error
+             (lispm-desktop-kernel--around-start-runtime
+              (lambda (_p)
+                (signal 'lispm-kernel-state-error
+                        (list "No kernel program to run: (env LISPM_KERNEL_EXPERIMENTAL_PLAN=1)")))
+              (list "env" "FOO=1" "lispm-kernel"))
+             :type 'lispm-kernel-state-error))
+          ;; 6. Exit transition waits until pending responses drain before refreshing.
+          (setq refreshes 0 rt-live nil rt-exited t rt-pending t)
+          (should (lispm-desktop-kernel--draining-p cur-rt))
+          (lispm-desktop-kernel--note-runtime-transition cur-rt)
+          (should (= refreshes 0))
+          (setq rt-pending nil)
+          (lispm-desktop-kernel--note-runtime-transition cur-rt)
+          (should (= refreshes 1))
+          ;; 7. Stop hook clears transient launch state.
+          (lispm-desktop-kernel--on-stop)
+          (should-not lispm-desktop-kernel--plan-launched-rt)
+          (should-not lispm-desktop-kernel--plan-launched-env)
+          (should-not lispm-desktop-kernel--plan-launched-fallback))))))
 
 (ert-deftest lispm-desktop-test-directory ()
   "`lispm-desktop-directory' is the checkout, holding the agents' icons."
@@ -6285,13 +6446,19 @@ opens its form to change or add one, or removes it once told to."
         (lispm-desktop-test--press "Remove…"))
       (should-not (assq 'test lispm-backends))
       (should (memq 'lispm-backends saved))
-      ;; With none chosen, the panel says so, offers to set a key for
-      ;; the remaining backends or add one, and hides Change… and Remove….
+      ;; The active backend controls lose Change… and Remove… when there
+      ;; is no selection.  Rows for individual backends still have their own.
       (should (string-search "No backend" (lispm-desktop-test--settings-text)))
-      (should (lispm-desktop-test--settings-button "Set Key…"))
-      (should (lispm-desktop-test--settings-button "Add…"))
-      (should-not (lispm-desktop-test--settings-button "Change…"))
-      (should-not (lispm-desktop-test--settings-button "Remove…"))
+      (save-excursion
+        (save-restriction
+          (goto-char (should (lispm-desktop-test--settings-button "Set Key…")))
+          (narrow-to-region (line-beginning-position) (line-end-position))
+          (should (lispm-desktop-test--settings-button "Add…"))
+          (should-not (lispm-desktop-test--settings-button "Change…"))
+          (should-not (lispm-desktop-test--settings-button "Remove…"))))
+      (when (> (length lispm-backends) 1)
+        (should (lispm-desktop-test--settings-button "Change…"))
+        (should (lispm-desktop-test--settings-button "Remove…")))
       ;; With a single unchosen backend, Set Key… opens its form directly;
       ;; with no backends left at all, only Add… remains.
       (setq lispm-backends '((openai :api openai :url "https://api.openai.com/v1"
@@ -6561,6 +6728,10 @@ selected skill's details and tools, and deletes a user skill or directory."
 stops, edits and removes them, and toggles autostart and default permission."
   (skip-unless (image-type-available-p 'svg))
   (skip-unless (require 'lispm-backend-form nil t))
+  ;; Newer Agents load the MCP form separately from the backend form.
+  (unless (fboundp 'lispm-mcp-form)
+    (skip-unless (or (featurep 'lispm-mcp) (locate-library "mcp")))
+    (require 'lispm-config-forms))
   (lispm-desktop-test--with-lispm-settings
     (let ((lispm-mcp-servers nil)
           (lispm-mcp-autostart t)
@@ -9427,7 +9598,14 @@ for, and none is published for the others."
   (should (equal (lispm-desktop-term--target "arm64-unknown-freebsd15.2") "aarch64-unknown-freebsd"))
   (should-not (lispm-desktop-term--target "aarch64-unknown-linux-musl"))
   (should-not (lispm-desktop-term--target "x86_64-pc-linux-musl"))
-  (should-not (lispm-desktop-term--target "x86_64-w64-mingw32"))
+  (let ((system-configuration-options "--prefix=/ucrt64"))
+    (should (equal (lispm-desktop-term--target "x86_64-w64-mingw32") "x86_64-pc-windows-msvc"))
+    (should (equal (lispm-desktop-term--target "aarch64-w64-mingw32") "aarch64-pc-windows-msvc")))
+  (should (equal (lispm-desktop-term--target "x86_64-pc-windows-msvc") "x86_64-pc-windows-msvc"))
+  (let ((system-configuration-options "--prefix=/mingw64")
+        (system-configuration-features "NATIVE_COMP"))
+    (should-not (lispm-desktop-term--target "x86_64-w64-mingw32")))
+  (should-not (lispm-desktop-term--target "sparc64-unknown-netbsd"))
   (should (equal (lispm-desktop-term--asset "aarch64-apple-darwin")
                  "liblispm_desktop_term-aarch64-apple-darwin.dylib"))
   (should (equal (lispm-desktop-term--asset "x86_64-unknown-linux-gnu")
@@ -11871,7 +12049,7 @@ it.  As LispM's terminal, a panel is listed in the minibuffer instead."
     "startup-command" "startup-service" "service-level"
     "update-check-automatically" "update-schedule"
     "update-install-automatically" "store-update-automatically"
-    "kernel" "emacs-build")
+    "kernel" "kernel-experimental-plan" "emacs-build")
   "The settings `settings_get' lists, each control a Control Panels panel
 offers.  The rules that mean something on one system only, pty and Apple
 Events, are there where they do.  Listed out, so that none is lost as the
@@ -19048,6 +19226,26 @@ LispM's agent's, which follows the desktop's too; told when it changes."
                      (list :title "Choose a Picture" :file "/tmp/bob.png"
                            :directory "/tmp/" :predicate #'ignore :preview t))))))
 
+(defun lispm-desktop-test--batch-ui-eval (form)
+  "Evaluate FORM in a child batch Emacs with Desktop and LispM UI on `load-path'."
+  (let* ((kit-dir (file-name-directory (locate-library "lispm-kit-i18n")))
+         (dlg-dir (file-name-directory (locate-library "lispm-ui-file-dialog")))
+         (ui-lib (locate-library "lispm-ui"))
+         (ui-root (and ui-lib (file-name-directory ui-lib)))
+         (src-dir (and ui-root (expand-file-name "src" ui-root)))
+         (dirs (delete-dups
+                (delq nil
+                      (append (list (expand-file-name "lisp" lispm-desktop-directory)
+                                    kit-dir dlg-dir ui-root)
+                              (when (and src-dir (file-directory-p src-dir))
+                                (seq-filter #'file-directory-p
+                                            (directory-files src-dir t "\\`[^.]"))))))))
+    (apply #'call-process
+           (expand-file-name invocation-name invocation-directory) nil t nil
+           "-Q" "--batch"
+           (append (cl-mapcan (lambda (dir) (list "-L" dir)) dirs)
+                   (list "--eval" (prin1-to-string form))))))
+
 (ert-deftest lispm-desktop-test-file-dialog-history-compat ()
   "History saved under the old name becomes LispM UI's Recent menu."
   (require 'savehist)
@@ -19071,21 +19269,14 @@ LispM's agent's, which follows the desktop's too; told when it changes."
                       ("/tmp/new.png" "/tmp/shared.png" "/tmp/old.png"))))
       (with-temp-buffer
         (should
-         (eq 0 (call-process
-                (expand-file-name invocation-name invocation-directory) nil t nil
-                "-Q" "--batch"
-                "-L" (expand-file-name "lisp" lispm-desktop-directory)
-                "-L" (file-name-directory (locate-library "lispm-kit-i18n"))
-                "-L" (file-name-directory (locate-library "lispm-ui-file-dialog"))
-                "--eval"
-                (prin1-to-string
-                 `(progn
-                    (setq ,old ',previous lispm-ui-choose-recent ',current)
-                    (require 'lispm-desktop-ui-compat)
-                    (let ((restored (list (symbol-value ',old) lispm-ui-choose-recent)))
-                      (setq lispm-ui-choose-recent '("/tmp/fresh.png"))
-                      (load "lispm-desktop-ui-compat" nil t)
-                      (prin1 (list restored (symbol-value ',old) lispm-ui-choose-recent))))))))
+         (eq 0 (lispm-desktop-test--batch-ui-eval
+                `(progn
+                   (setq ,old ',previous lispm-ui-choose-recent ',current)
+                   (require 'lispm-desktop-ui-compat)
+                   (let ((restored (list (symbol-value ',old) lispm-ui-choose-recent)))
+                     (setq lispm-ui-choose-recent '("/tmp/fresh.png"))
+                     (load "lispm-desktop-ui-compat" nil t)
+                     (prin1 (list restored (symbol-value ',old) lispm-ui-choose-recent)))))))
         (should
          (string-suffix-p
           (prin1-to-string (list (list expected expected)
@@ -19109,48 +19300,41 @@ LispM's agent's, which follows the desktop's too; told when it changes."
               (when (or (cdr variables) (null current))
                 (with-temp-buffer
                   (should
-                   (eq 0 (call-process
-                          (expand-file-name invocation-name invocation-directory) nil t nil
-                          "-Q" "--batch"
-                          "-L" (expand-file-name "lisp" lispm-desktop-directory)
-                          "-L" (file-name-directory (locate-library "lispm-kit-i18n"))
-                          "-L" (file-name-directory (locate-library "lispm-ui-file-dialog"))
-                          "--eval"
-                          (prin1-to-string
-                           `(progn
-                              (require 'lispm-ui-file-dialog)
-                              (require 'savehist)
-                              (setq savehist-file ,file
-                                    savehist-autosave-interval nil
-                                    savehist-save-minibuffer-history nil
-                                    savehist-additional-variables
-                                    '(lispm-desktop-test-history-shared ,@variables)
-                                    lispm-desktop-test-history-shared
-                                    (let ((shared (list "same"))) (list shared shared))
-                                    ,old '("/tmp/shared.png" "/tmp/old.png")
-                                    lispm-ui-choose-recent ',current
-                                    lispm-desktop-test-history-evaluations 0)
-                              (savehist-save)
-                              ;; savehist evaluates this once; the migration
-                              ;; must only read its data, never evaluate it.
-                              (with-temp-buffer
-                                (insert "\n(setq lispm-desktop-test-history-evaluations (1+ lispm-desktop-test-history-evaluations))\n")
-                                (append-to-file (point-min) (point-max) savehist-file))
-                              (setq ,old nil lispm-ui-choose-recent nil)
-                              ,@(when (memq restore '(before stopped))
-                                  '((savehist-mode 1)))
-                              ,@(when (eq restore 'stopped) '((savehist-mode -1)))
-                              (require 'lispm-desktop-ui-compat)
-                              ,@(when (eq restore 'after) '((savehist-mode 1)))
-                              (let ((restored (list (symbol-value ',old) lispm-ui-choose-recent)))
-                                (setq lispm-ui-choose-recent '("/tmp/fresh.png"))
-                                (load "lispm-desktop-ui-compat" nil t)
-                                (savehist-mode -1)
-                                (savehist-mode 1)
-                                (prin1 (list restored (symbol-value ',old) lispm-ui-choose-recent
-                                             (not (memq #'lispm-desktop-ui-compat--restore-recent
-                                                        savehist-mode-hook))
-                                             lispm-desktop-test-history-evaluations))))))))
+                   (eq 0 (lispm-desktop-test--batch-ui-eval
+                          `(progn
+                             (require 'lispm-ui-file-dialog)
+                             (require 'savehist)
+                             (setq savehist-file ,file
+                                   savehist-autosave-interval nil
+                                   savehist-save-minibuffer-history nil
+                                   savehist-additional-variables
+                                   '(lispm-desktop-test-history-shared ,@variables)
+                                   lispm-desktop-test-history-shared
+                                   (let ((shared (list "same"))) (list shared shared))
+                                   ,old '("/tmp/shared.png" "/tmp/old.png")
+                                   lispm-ui-choose-recent ',current
+                                   lispm-desktop-test-history-evaluations 0)
+                             (savehist-save)
+                             ;; savehist evaluates this once; the migration
+                             ;; must only read its data, never evaluate it.
+                             (with-temp-buffer
+                               (insert "\n(setq lispm-desktop-test-history-evaluations (1+ lispm-desktop-test-history-evaluations))\n")
+                               (append-to-file (point-min) (point-max) savehist-file))
+                             (setq ,old nil lispm-ui-choose-recent nil)
+                             ,@(when (memq restore '(before stopped))
+                                 '((savehist-mode 1)))
+                             ,@(when (eq restore 'stopped) '((savehist-mode -1)))
+                             (require 'lispm-desktop-ui-compat)
+                             ,@(when (eq restore 'after) '((savehist-mode 1)))
+                             (let ((restored (list (symbol-value ',old) lispm-ui-choose-recent)))
+                               (setq lispm-ui-choose-recent '("/tmp/fresh.png"))
+                               (load "lispm-desktop-ui-compat" nil t)
+                               (savehist-mode -1)
+                               (savehist-mode 1)
+                               (prin1 (list restored (symbol-value ',old) lispm-ui-choose-recent
+                                            (not (memq #'lispm-desktop-ui-compat--restore-recent
+                                                       savehist-mode-hook))
+                                            lispm-desktop-test-history-evaluations)))))))
                   (let ((expected (delete-dups
                                    (append current '("/tmp/shared.png" "/tmp/old.png") nil))))
                     (should
@@ -19184,38 +19368,31 @@ LispM's agent's, which follows the desktop's too; told when it changes."
             (delete-file file))
           (with-temp-buffer
             (should
-             (eq 0 (call-process
-                    (expand-file-name invocation-name invocation-directory) nil t nil
-                    "-Q" "--batch"
-                    "-L" (expand-file-name "lisp" lispm-desktop-directory)
-                    "-L" (file-name-directory (locate-library "lispm-kit-i18n"))
-                    "-L" (file-name-directory (locate-library "lispm-ui-file-dialog"))
-                    "--eval"
-                    (prin1-to-string
-                     `(progn
-                        (require 'lispm-ui-file-dialog)
-                        (setq savehist-file ,file savehist-autosave-interval nil)
-                        (lispm-ui-file-dialog--remember "/tmp/before.png")
-                        (require 'lispm-desktop-ui-compat)
-                        (lispm-ui-file-dialog--remember "/tmp/shared.png")
-                        ;; Exercise the savehist autoload and a disable call
-                        ;; before its first restoration, with more choices later.
-                        (savehist-mode -1)
-                        (lispm-ui-file-dialog--remember "/tmp/after.png")
-                        (savehist-mode 1)
-                        (let ((restored (list (symbol-value ',old) lispm-ui-choose-recent)))
-                          (setq lispm-ui-choose-recent nil)
-                          (load "lispm-desktop-ui-compat" nil t)
-                          (savehist-mode -1)
-                          (savehist-mode 1)
-                          (princ (format "\n%S" (list restored
-                                                      (symbol-value ',old) lispm-ui-choose-recent
-                                                      (not (memq #'lispm-desktop-ui-compat--restore-recent
-                                                                 savehist-mode-hook))
-                                                      (not (advice-member-p
-                                                            #'lispm-desktop-ui-compat--capture-recent
+             (eq 0 (lispm-desktop-test--batch-ui-eval
+                    `(progn
+                       (require 'lispm-ui-file-dialog)
+                       (setq savehist-file ,file savehist-autosave-interval nil)
+                       (lispm-ui-file-dialog--remember "/tmp/before.png")
+                       (require 'lispm-desktop-ui-compat)
+                       (lispm-ui-file-dialog--remember "/tmp/shared.png")
+                       ;; Exercise the savehist autoload and a disable call
+                       ;; before its first restoration, with more choices later.
+                       (savehist-mode -1)
+                       (lispm-ui-file-dialog--remember "/tmp/after.png")
+                       (savehist-mode 1)
+                       (let ((restored (list (symbol-value ',old) lispm-ui-choose-recent)))
+                         (setq lispm-ui-choose-recent nil)
+                         (load "lispm-desktop-ui-compat" nil t)
+                         (savehist-mode -1)
+                         (savehist-mode 1)
+                         (princ (format "\n%S" (list restored
+                                                     (symbol-value ',old) lispm-ui-choose-recent
+                                                     (not (memq #'lispm-desktop-ui-compat--restore-recent
+                                                                savehist-mode-hook))
+                                                     (not (advice-member-p
+                                                           #'lispm-desktop-ui-compat--capture-recent
                                                             'savehist-mode)))))
-                          (savehist-mode -1)))))))
+                          (savehist-mode -1))))))
             (let ((expected (append '("/tmp/after.png" "/tmp/shared.png" "/tmp/before.png")
                                     (and (memq 'lispm-ui-choose-recent variables)
                                          '("/tmp/saved-ui.png"))
@@ -22055,7 +22232,7 @@ reuse the pooled frame on reopen without `make-frame', exclude pooled frames fro
 from `global-corfu-modes', and pin `lispm-ui' 0.14.5 and `lispm' 0.27.0."
   (should (equal (plist-get (cdr (assq 'lispm-ui lispm-desktop-deps)) :version) "0.14.5"))
   (should (equal (plist-get (cdr (assq 'lispm lispm-desktop-deps)) :version) "0.27.0"))
-  (should (equal (plist-get (cdr (assq 'lispm-browser lispm-desktop-deps)) :version) "0.4.3"))
+  (should (equal (plist-get (cdr (assq 'lispm-browser lispm-desktop-deps)) :version) "0.5.0"))
   (let ((corfu-mode t)
         (corfu-auto t)
         (completion-at-point-functions (list #'ignore)))
@@ -24034,6 +24211,75 @@ with one marker per reasoning run and a newline before the answer."
           (should (equal (lispm-desktop-deepseek--acp-input) "")))
       (kill-buffer buffer))))
 
+(ert-deftest lispm-desktop-test-windows-predicate-and-stty ()
+  "Native Windows predicate and stty bypass behave as expected."
+  (let ((system-type 'windows-nt))
+    (should (lispm-desktop-windows-p))
+    (let ((args '(buf "shell" "powershell.exe" nil ("-NoLogo"))))
+      (should (equal (lispm-desktop-eat-wrap-command-with-stty args) args))))
+  (let ((system-type 'darwin))
+    (should-not (lispm-desktop-windows-p))))
+
+(ert-deftest lispm-desktop-test-windows-scale-command-skips-convert ()
+  "Windows never invokes System32 convert.exe to scale desktop wallpaper."
+  (let ((system-type 'windows-nt))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (name) (when (equal name "convert") "C:/Windows/System32/convert.exe"))))
+      (should-not (lispm-desktop--scale-command "a.png" "b.jpg" 1920 1080)))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (name) (when (equal name "magick") "C:/Program Files/ImageMagick/magick.exe"))))
+      (should (equal (car (lispm-desktop--scale-command "a.png" "b.jpg" 1920 1080)) "magick")))))
+
+(ert-deftest lispm-desktop-test-windows-needs-disallows-brew ()
+  "Homebrew formulae are not auto-installable on Windows and show winget hints."
+  (let ((system-type 'windows-nt)
+        (need '(program "ripgrep" :brew "ripgrep" :for "searching")))
+    (should-not (lispm-desktop-needs-installable-p need))
+    (should (equal (lispm-desktop-needs-install-command need) "winget install ripgrep"))))
+
+(ert-deftest lispm-desktop-test-windows-term-target-and-asset ()
+  "Terminal module target and asset naming support UCRT/MSVC Windows builds
+and reject MSVCRT-only MinGW builds."
+  (let ((system-configuration-options "--prefix=/ucrt64"))
+    (should (equal (lispm-desktop-term--target "x86_64-w64-mingw32") "x86_64-pc-windows-msvc"))
+    (should (equal (lispm-desktop-term--target "aarch64-w64-mingw32") "aarch64-pc-windows-msvc")))
+  (should (equal (lispm-desktop-term--target "x86_64-pc-windows-msvc") "x86_64-pc-windows-msvc"))
+  (should (equal (lispm-desktop-term--target "aarch64-pc-windows-msvc") "aarch64-pc-windows-msvc"))
+  (let ((system-configuration-options "--prefix=/mingw64")
+        (system-configuration-features "NATIVE_COMP"))
+    (should-not (lispm-desktop-term--target "x86_64-w64-mingw32"))
+    (should-not (lispm-desktop-term--target "aarch64-w64-mingw32")))
+  (should (equal (lispm-desktop-term--asset "x86_64-pc-windows-msvc")
+                 "lispm_desktop_term-x86_64-pc-windows-msvc.dll"))
+  (should (equal (lispm-desktop-term--asset "aarch64-pc-windows-msvc")
+                 "lispm_desktop_term-aarch64-pc-windows-msvc.dll")))
+
+(ert-deftest lispm-desktop-test-windows-update-needs-installer ()
+  "An update changing install.ps1 triggers the installer on Windows without
+requiring macOS LispM.app."
+  (skip-unless (executable-find "git"))
+  (lispm-desktop-test--with-update
+    (pcase-let ((`(,root ,checkout ,work) (lispm-desktop-test--update-repositories)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'lispm-desktop-update--desktop-p) #'always)
+                    ((symbol-function 'lispm-desktop-update--app) #'ignore))
+            (lispm-desktop-test--update-push work "install.ps1" "Update Windows installer")
+            (lispm-desktop-test--update-release work "v0.2.0")
+            (let ((result (lispm-desktop-test--update-check checkout)))
+              (should (plist-get result :app))
+              (setq lispm-desktop-update--results (list result))
+              (let ((system-type 'windows-nt))
+                (should (lispm-desktop-update-needs-installer-p)))))
+        (delete-directory root t)))))
+
+(ert-deftest lispm-desktop-test-windows-startup-login-file ()
+  "Windows login startup file uses the user's Startup folder under APPDATA."
+  (let ((system-type 'windows-nt)
+        (process-environment (cons "APPDATA=/tmp/win-appdata" process-environment)))
+    (should (equal (lispm-desktop-startup-login-file)
+                   (expand-file-name
+                    "Microsoft/Windows/Start Menu/Programs/Startup/LispM.vbs"
+                    "/tmp/win-appdata")))))
 (provide 'lispm-desktop-test)
 ;;; lispm-desktop-test.el ends here
 

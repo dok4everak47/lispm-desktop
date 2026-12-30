@@ -161,9 +161,9 @@ writes it once the workflow has published the release.")
 target/release, or target/TRIPLE/release when a build target is set."
   (seq-filter (lambda (file) (member (file-name-extension file) '("dylib" "so" "dll")))
               (append (file-expand-wildcards
-                       (expand-file-name "target/release/liblispm_desktop_term.*" lispm-desktop-term-source-directory))
+                       (expand-file-name "target/release/*lispm_desktop_term.*" lispm-desktop-term-source-directory))
                       (file-expand-wildcards
-                       (expand-file-name "target/*/release/liblispm_desktop_term.*" lispm-desktop-term-source-directory)))))
+                       (expand-file-name "target/*/release/*lispm_desktop_term.*" lispm-desktop-term-source-directory)))))
 
 (defvar lispm-desktop-term--building nil
   "The Cargo process building the module, while it runs.")
@@ -351,6 +351,20 @@ kept under it, so a library downloaded for the sources stays current for
 them whatever its time, and none is once they change."
   (substring (lispm-desktop-term-source-digest) 0 16))
 
+(defun lispm-desktop-term--windows-ucrt-p (configuration)
+  "Return non-nil when Windows Emacs CONFIGURATION uses UCRT or MSVC.
+On Windows, `emacs' 0.23.0 `Env::open_channel' passes CRT file descriptors
+across the module boundary, so an MSVC/UCRT-built DLL only matches an Emacs
+linked against UCRT (such as MSVC or MSYS2 UCRT64), not MSVCRT-only MinGW."
+  (let ((case-fold-search t))
+    (or (string-match-p "\\(?:windows\\|msvc\\|ucrt\\)" configuration)
+        (and (boundp 'system-configuration-options)
+             (stringp system-configuration-options)
+             (string-match-p "\\(?:ucrt\\|msvc\\)" system-configuration-options))
+        (and (boundp 'system-configuration-features)
+             (stringp system-configuration-features)
+             (string-match-p "\\(?:ucrt\\|msvc\\)" system-configuration-features)))))
+
 (defun lispm-desktop-term--target (&optional configuration)
   "Return the Rust target of the prebuilt module for an Emacs built for
 CONFIGURATION, by default this one's `system-configuration', or nil when
@@ -360,11 +374,19 @@ none is published for it."
           ((string-match-p "\\`x86_64-[^-]+-linux-gnu\\'" configuration) "x86_64-unknown-linux-gnu")
           ((string-match-p "\\`aarch64-[^-]+-linux-gnu\\'" configuration) "aarch64-unknown-linux-gnu")
           ((string-match-p "\\`\\(?:x86_64\\|amd64\\)-[^-]+-freebsd" configuration) "x86_64-unknown-freebsd")
-          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-freebsd" configuration) "aarch64-unknown-freebsd"))))
+          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-freebsd" configuration) "aarch64-unknown-freebsd")
+          ((and (string-match-p "\\`x86_64-.*-\\(?:mingw\\|windows\\|msvc\\|nt\\)" configuration)
+                (lispm-desktop-term--windows-ucrt-p configuration))
+           "x86_64-pc-windows-msvc")
+          ((and (string-match-p "\\`\\(?:aarch64\\|arm64\\)-.*-\\(?:mingw\\|windows\\|msvc\\|nt\\)" configuration)
+                (lispm-desktop-term--windows-ucrt-p configuration))
+           "aarch64-pc-windows-msvc"))))
 
 (defun lispm-desktop-term--asset (target)
   "Return the name the library for Rust TARGET is published under."
-  (format "liblispm_desktop_term-%s.%s" target (if (string-suffix-p "-darwin" target) "dylib" "so")))
+  (cond ((string-suffix-p "-darwin" target) (format "liblispm_desktop_term-%s.dylib" target))
+        ((string-search "-windows-" target) (format "lispm_desktop_term-%s.dll" target))
+        (t (format "liblispm_desktop_term-%s.so" target))))
 
 (defun lispm-desktop-term--prebuilt-directory ()
   "Return the directory downloaded libraries are kept in, by version."
@@ -511,6 +533,9 @@ module loads, else 1, having said what went wrong."
 
 (defvar-local lispm-desktop-term--exit-code nil
   "The exit code of the terminal's program, once it exited.")
+
+(defvar-local lispm-desktop-term--history-pending nil
+  "Non-nil if a history scroll still needs painting after program exit.")
 
 (defvar-local lispm-desktop-term-title nil
   "The title the terminal's program last set, or nil.")
@@ -745,6 +770,16 @@ back, as it does with the theme; Claude Code then looks again."
 (defvar-local lispm-desktop-term--lines nil
   "How many lines the buffer holds, the screen's height when last drawn.")
 
+(defun lispm-desktop-term--insert-exit-notice (code)
+  "Append the notice for exit CODE below the terminal screen."
+  (let ((inhibit-read-only t)
+        (notice (if (= code 0)
+                    (lispm-desktop-tr "[Process exited]")
+                  (lispm-desktop-tr "[Process exited with code %d]" code))))
+    (save-excursion
+      (goto-char (point-max))
+      (insert (propertize (concat "\n" notice) 'face 'shadow)))))
+
 (defun lispm-desktop-term--ensure-lines (lines)
   "Make the buffer hold LINES lines, blank when it held another number.
 Only the terminal writes the buffer, so the count is kept rather than
@@ -752,13 +787,15 @@ counted."
   (unless (eql lispm-desktop-term--lines lines)
     (erase-buffer)
     (insert (make-string (max 0 (1- lines)) ?\n))
+    (when lispm-desktop-term--exit-code
+      (lispm-desktop-term--insert-exit-notice lispm-desktop-term--exit-code))
     (setq lispm-desktop-term--lines lines)))
 
 (defun lispm-desktop-term--render (&optional full)
-  "Draw the changed lines of the current buffer's terminal, every line when
-FULL, and place the cursor.  A terminal whose program exited keeps its
-last screen and the notice under it."
-  (when (and lispm-desktop-term--terminal (not lispm-desktop-term--exit-code))
+  "Draw changed terminal lines, all lines when FULL, and place the cursor.
+After exit keep the last screen and its notice until the user scrolls."
+  (when (and lispm-desktop-term--terminal
+             (or (not lispm-desktop-term--exit-code) lispm-desktop-term--history-pending))
     (pcase-let* ((`[,lines ,cursor-line ,cursor-column ,shape ,changed]
                   (lispm-desktop-term-module-render lispm-desktop-term--terminal full))
                  (inhibit-read-only t)
@@ -777,13 +814,17 @@ last screen and the notice under it."
               (insert (lispm-desktop-term--propertize text runs))
               (forward-line 0))))
         (goto-char (point-min))
-        (forward-line cursor-line)
-        (move-to-column cursor-column t)
+        ;; A cursor below the viewport includes the history offset.  Keep
+        ;; point on screen so redisplay cannot scroll to or pad the notice.
+        (when (< cursor-line lines)
+          (forward-line cursor-line)
+          (move-to-column cursor-column t))
         (setq cursor-type (pcase shape (1 'box) (2 'hbar) (3 '(bar . 2)) (4 'hollow) (_ nil))))
       (let ((point (point)))
         (dolist (window (get-buffer-window-list (current-buffer) nil t))
           (set-window-start window (point-min) t)
           (set-window-point window point)))
+      (setq lispm-desktop-term--history-pending nil)
       (restore-buffer-modified-p nil))))
 
 (defun lispm-desktop-term--happen (buffer)
@@ -806,13 +847,7 @@ exits, clipboard."
          ;; Its last screen is drawn once, shown or not, and kept.
          (lispm-desktop-term--render t)
          (setq lispm-desktop-term--exit-code code)
-         (let ((inhibit-read-only t))
-           (save-excursion
-             (goto-char (point-max))
-             (insert (propertize (concat "\n" (if (= code 0)
-                                                 (lispm-desktop-tr "[Process exited]")
-                                               (lispm-desktop-tr "[Process exited with code %d]" code)))
-                                 'face 'shadow))))
+         (lispm-desktop-term--insert-exit-notice code)
          (run-hook-with-args 'lispm-desktop-term-exit-functions buffer code))))))
 
 ;;;; The scheduler
@@ -980,11 +1015,23 @@ Codex read as a new line.")
 (defun lispm-desktop-term-right () "Send Right." (interactive) (lispm-desktop-term--send (lispm-desktop-term--cursor-key "C")))
 (defun lispm-desktop-term-left () "Send Left." (interactive) (lispm-desktop-term--send (lispm-desktop-term--cursor-key "D")))
 
+(defun lispm-desktop-term--scroll-history (lines &optional immediate)
+  "Scroll history by LINES and draw next frame, or now when IMMEDIATE.
+Apply each movement separately so reversing at a boundary is accurate.
+The module marks the entire screen dirty when its viewport changes."
+  (lispm-desktop-term-module-scroll lispm-desktop-term--terminal lines)
+  (when lispm-desktop-term--exit-code
+    (setq lispm-desktop-term--history-pending t))
+  (if immediate
+      (lispm-desktop-term--render)
+    (when lispm-desktop-term--id
+      (cl-pushnew lispm-desktop-term--id lispm-desktop-term--pending)
+      (lispm-desktop-term--schedule))))
+
 (defun lispm-desktop-term-scroll-back (&optional lines)
   "Scroll the terminal's view LINES into its history, back when negative."
   (interactive "p")
-  (lispm-desktop-term-module-scroll lispm-desktop-term--terminal (or lines 1))
-  (lispm-desktop-term--render t))
+  (lispm-desktop-term--scroll-history (or lines 1) t))
 
 (defun lispm-desktop-term-scroll-forward (&optional lines)
   "Scroll the terminal's view LINES forward toward the live screen."
@@ -1015,25 +1062,37 @@ at 95 so that the report stays ASCII and which tells no button released."
       (string ?\e ?\[ ?M (+ 32 (if release (logior 3 (logand button -4)) button))
               (+ 32 (min column 95)) (+ 32 (min line 95))))))
 
-(defun lispm-desktop-term--wheel (event lines)
-  "Scroll for the mouse wheel EVENT by LINES, as Alacritty does: a program
-that asked for mouse reports is told of the wheel, one holding the whole
-screen gets cursor keys, and otherwise the terminal's history scrolls.
+(defun lispm-desktop-term--wheel-lines (event fallback)
+  "Return signed lines for wheel EVENT, using FALLBACK for plain clicks.
+FALLBACK also gives the direction.  Emacs reports one line for both
+an explicit single line and a click with no count, so check whether
+the event actually carries a count before using `event-line-count'."
+  (if (integerp (nth 3 event))
+      (* (cl-signum fallback) (max 1 (event-line-count event)))
+    fallback))
+
+(defun lispm-desktop-term--wheel (event fallback)
+  "Scroll for wheel EVENT, using FALLBACK lines for a plain click.
+A program that requested mouse reports receives wheel reports.  A program
+holding the whole screen gets cursor keys.  Otherwise history scrolls.
 With Shift the history always scrolls."
-  (with-current-buffer (window-buffer (posn-window (event-start event)))
-    (let ((modes (lispm-desktop-term-modes))
-          (shift (memq 'shift (event-modifiers event))))
-      (cond ((and (/= 0 (logand 8 modes)) (not shift))
-             (lispm-desktop-term--send
-              (apply #'concat (make-list (max 1 (event-line-count event))
-                                         (lispm-desktop-term--mouse-report
-                                          (if (> lines 0) 64 65)
-                                          (lispm-desktop-term--mouse-cell (event-start event))
-                                          (event-modifiers event))))))
-            ((and (/= 0 (logand 4 modes)) (not shift))
-             (lispm-desktop-term--send (apply #'concat (make-list (abs lines) (if (> lines 0) "\eOA" "\eOB")))))
-            (t (lispm-desktop-term-module-scroll lispm-desktop-term--terminal lines)
-               (lispm-desktop-term--render t))))))
+  (when-let* ((window (posn-window (event-start event))) ((window-live-p window)))
+    (with-current-buffer (window-buffer window)
+      (let ((modes (if lispm-desktop-term--exit-code 0 (lispm-desktop-term-modes)))
+            (lines (lispm-desktop-term--wheel-lines event fallback))
+            (shift (memq 'shift (event-modifiers event))))
+        (cond
+         ((and (/= 0 (logand 8 modes)) (not shift))
+          (let ((report (lispm-desktop-term--mouse-report
+                         (if (> lines 0) 64 65)
+                         (lispm-desktop-term--mouse-cell (event-start event))
+                         (event-modifiers event))))
+            (lispm-desktop-term--send
+             (apply #'concat (make-list (max 1 (event-line-count event)) report)))))
+         ((and (/= 0 (logand 4 modes)) (not shift))
+          (lispm-desktop-term--send
+           (apply #'concat (make-list (abs lines) (if (> lines 0) "\eOA" "\eOB")))))
+         (t (lispm-desktop-term--scroll-history lines)))))))
 
 (defun lispm-desktop-term-wheel-up (event)
   "Scroll back for mouse wheel EVENT."
@@ -1234,9 +1293,11 @@ A buffer of that name still running is returned as it is."
                            (unless (window-minibuffer-p) (selected-window))))
                (size (if window (lispm-desktop-term--window-size window) '(80 . 24)))
                ;; Backspace sends DEL, as the terminal's erase character.
-               (command (list "/bin/sh" "-c"
-                              (format "stty erase '^?' 2>/dev/null; exec %s"
-                                      (mapconcat #'shell-quote-argument (cons program args) " ")))))
+               (command (if (eq system-type 'windows-nt)
+                            (cons program args)
+                          (list "/bin/sh" "-c"
+                                (format "stty erase '^?' 2>/dev/null; exec %s"
+                                        (mapconcat #'shell-quote-argument (cons program args) " "))))))
           (setq default-directory (file-name-as-directory directory)
                 lispm-desktop-term--size size
                 lispm-desktop-term--exit-code nil
