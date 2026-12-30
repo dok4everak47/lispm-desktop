@@ -1671,4 +1671,6 @@ Rust 的套件管理器 Cargo 會在安裝程式中
   ("Skipped because of local changes: %s.  Clean them before updating all parts." . "因目前程式碼有修改而略過：%s。請清理後再更新全部組件。")
   ("Blocked by local changes" . "因本機修改未更新")
   ("Auto-approve outside root and always-ask tools" . "自動核准根目錄外寫入與始終詢問工具")
-  ("when the tool class is set to Allow" . "當該工具類別設為允許時")))
+  ("when the tool class is set to Allow" . "當該工具類別設為允許時")
+  ("Session has no id" . "工作階段沒有 ID")
+  ("Title must not be empty" . "標題不可為空白")))

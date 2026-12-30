@@ -17569,6 +17569,7 @@ once the turn that asked is over and saved: then only, and once."
     lispm-desktop-setup-strip lispm-desktop-setup-guide lispm-desktop-setup-look
     lispm-desktop-setup-glass lispm-desktop-setup-ai lispm-desktop-setup-agent-list
     lispm-desktop-setup-shells lispm-agents-setup-claude lispm-agents-setup-codex
+    lispm-desktop-setup-deepseek
     lispm-desktop-setup-characters lispm-desktop--install-missing-fonts)
   "What the desktop sets up, and LispM's terminal does not.")
 
@@ -22494,6 +22495,1544 @@ Platinum to redraw; Platinum itself is told through its own hook."
   (should-not (lispm-desktop-wayland-p))
   (should (eql (lispm-desktop-scale-factor) 1.0))
   (should (= (lispm-desktop-scale-key) 100)))
+
+;;;; DeepSeek Harness
+
+(defun lispm-desktop-test--deepseek-json (file object)
+  "Write OBJECT as JSON to FILE, making its directory."
+  (make-directory (file-name-directory file) t)
+  (with-temp-file file
+    (insert (json-serialize object :null-object nil :false-object :false))
+    (insert "\n")))
+
+(defun lispm-desktop-test--deepseek-row (value &optional ver seq)
+  "Return a projection cache row with VALUE, VER and SEQ."
+  (list (cons 'ver (or ver 1))
+        (cons 'seq (or seq 1))
+        (cons 'val value)))
+
+(defun lispm-desktop-test--deepseek-doc (cwd rows &optional createdAt)
+  "Return a projection cache document for CWD and ROWS."
+  (list (cons 'version 1)
+        (cons 'record
+              (list (cons 'identity
+                          (list (cons 'formatVersion 1)
+                                (cons 'createdAt (or createdAt 1700000000000))
+                                (cons 'cwd cwd)))
+                    (cons 'rows rows)))))
+
+(defun lispm-desktop-test--deepseek-options (&optional current)
+  "Return ACP config options with the model option at CURRENT."
+  (list
+   (list :id "reasoning_effort" :type "select" :currentValue "high"
+         :options (list (list :value "high")))
+   (list :id "model" :type "select"
+         :currentValue (or current "[\"deepseek-official\",\"deepseek-v4-flash\"]")
+         :options
+         (list
+          (list :group "DeepSeek"
+                :options (list (list :value "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+                                     :name "Flash")))
+          (list :group "Magpie"
+                :options (list (list :value "[\"magpie\",\"group/free-pool\"]"
+                                     :name "Free pool")))))))
+
+(defun lispm-desktop-test--deepseek-client (&rest args)
+  "Return an ACP client made with ARGS and an empty pending table."
+  (apply #'lispm-acp-client--make
+         :pending (make-hash-table :test #'eql) args))
+
+(ert-deftest lispm-desktop-test-deepseek-setup-registers-agent ()
+  "DeepSeek Harness is a built-in ACP agent with its key, session reader,
+and model and resume adjustments installed once."
+  (let ((lispm-agents-defined nil)
+        (lispm-agents--keys nil)
+        (lispm-agents-key-maps (list 'lispm-agents-map))
+        (lispm-agents-map (make-sparse-keymap))
+        (lispm-agents-changed-hook nil)
+        (lispm-agents-acp--configs (make-hash-table :test #'eq))
+        (lispm-agents-acp--records (make-hash-table :test #'equal))
+        (lispm-desktop-conversation-modes nil))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (program &rest _)
+                 (and (equal program "dsh") "/usr/bin/dsh"))))
+      (should (eq (lispm-desktop-setup-deepseek) 'deepseek-harness))
+      (should (eq (lispm-desktop-setup-deepseek) 'deepseek-harness))
+      (let ((props (lispm-agents-props 'deepseek-harness)))
+        (should (equal (plist-get props :name) "DeepSeek Harness"))
+        (should (equal (plist-get props :program) "dsh"))
+        (should (equal (plist-get props :key) "d"))
+        (should (equal (plist-get props :text-icon) "✦"))
+        (should (equal (plist-get props :icon)
+                       '(nerd-icons-codicon "nf-cod-sparkle" nil)))
+        (should (plist-get props :built-in))
+        (should (eq (plist-get props :command) #'lispm-agents-deepseek-harness-new))
+        (should (eq (plist-get props :sessions) #'lispm-desktop-deepseek--sessions))
+        (should (eq (plist-get props :rename) #'lispm-desktop-deepseek--rename))
+        (should (eq (plist-get props :files) #'lispm-desktop-deepseek--session-files))
+        (should (eq (plist-get props :transcript) #'lispm-desktop-deepseek--transcript))
+        (should (eq (plist-get props :resumable) #'lispm-desktop-deepseek--resumable-p))
+        (should (eq (plist-get props :short-id) #'lispm-desktop-deepseek--short-id))
+        ;; The ACP backend's properties stay in place.
+        (should (plist-get props :new))
+        (should (plist-get props :resume))
+        (should (plist-get props :buffer-p))
+        (should (plist-get props :send))
+        (should (plist-get props :submit))
+        (should (plist-get props :ready))
+        (should (plist-get props :deliver))
+        (should (plist-get props :answer)))
+      (should (eq (keymap-lookup lispm-agents-map "d")
+                  #'lispm-agents-deepseek-harness-new))
+      (should (memq 'deepseek-harness (mapcar #'car (lispm-agents-available))))
+      (should (memq 'lispm-agents-acp-mode lispm-desktop-conversation-modes))
+      (dolist (symbol '(lispm-acp-session-new lispm-acp-session-load))
+        (let ((count 0))
+          (advice-mapc (lambda (&rest _) (cl-incf count)) symbol)
+          (should (= count 1))))
+      (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) nil)))
+        (should-not (memq 'deepseek-harness
+                          (mapcar #'car (lispm-agents-available))))))))
+
+(ert-deftest lispm-desktop-test-deepseek-path-encoding ()
+  "DeepSeek's project keys, session segments and transcript lookup match
+its on-disk layout."
+  (should (equal (lispm-desktop-deepseek--project-key "/tmp") "--tmp--"))
+  (should (equal (lispm-desktop-deepseek--project-key "/home/a b")
+                 "--home-a~0020b--"))
+  (should (equal (lispm-desktop-deepseek--project-key "/tmp//x/") "--tmp-x---"))
+  (should (equal (lispm-desktop-deepseek--project-key "C:\\Users\\x")
+                 "--C-Users-x--"))
+  (should (equal (lispm-desktop-deepseek--project-key "/") "--root--"))
+  (should (equal (lispm-desktop-deepseek--project-key "~") "--~007E--"))
+  (should (equal (lispm-desktop-deepseek--project-key "/😀")
+                 "--~D83D~DE00--"))
+  (let ((long (lispm-desktop-deepseek--project-key
+               (concat "/" (make-string 400 ?a)))))
+    (should (= (length long) 255))
+    (should (string-prefix-p "--" long))
+    (should (string-suffix-p "--" long)))
+  (should-error (lispm-desktop-deepseek--project-key "") :type 'error)
+  (should (equal (lispm-desktop-deepseek--encode-segment ".") "~002E"))
+  (should (equal (lispm-desktop-deepseek--encode-segment "..") "~002E~002E"))
+  (should (equal (lispm-desktop-deepseek--encode-segment "a/b") "a~002Fb"))
+  (should (equal (lispm-desktop-deepseek--encode-segment "~") "~007E"))
+  (should (equal (lispm-desktop-deepseek--encode-segment "ABC-_.9") "ABC-_.9"))
+  (should (equal (lispm-desktop-deepseek--encode-segment "é") "~00E9"))
+  (should (equal (lispm-desktop-deepseek--encode-segment "😀") "~D83D~DE00"))
+  (should-error (lispm-desktop-deepseek--encode-segment "") :type 'error)
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (id "session-abc-123")
+         (cwd "/work/proj"))
+    (unwind-protect
+        (let ((lispm-desktop-deepseek-home home))
+          (let* ((dir (lispm-desktop-deepseek--session-directory id cwd)))
+            (should (equal (file-name-as-directory
+                            (file-name-directory (directory-file-name dir)))
+                           (file-name-as-directory
+                            (expand-file-name
+                             (lispm-desktop-deepseek--project-key cwd)
+                             (expand-file-name "sessions/" home)))))
+            (should (equal (file-name-nondirectory
+                            (directory-file-name dir))
+                           (lispm-desktop-deepseek--encode-segment id)))
+            (make-directory dir t)
+            (with-temp-file (expand-file-name "session.v3.jsonl" dir)
+              (insert "old\n"))
+            (with-temp-file (expand-file-name "session.v4.jsonl.zstd" dir)
+              (insert "new\n"))
+            (with-temp-file (expand-file-name "other.jsonl" dir)
+              (insert "no\n"))
+            (should (equal (lispm-desktop-deepseek--transcript-file id cwd)
+                           (expand-file-name "session.v4.jsonl.zstd" dir)))
+            (should-not (lispm-desktop-deepseek--transcript-file id "/work/other"))
+            (should-not (lispm-desktop-deepseek--transcript-file "missing" cwd))))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-sessions-from-projcache ()
+  "Projection cache rows give sessions their titles, first prompts,
+subagents, parent links, renamed titles and live records."
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (titles (expand-file-name "titles.eld" home))
+         (sessions-dir (expand-file-name "storages/session_projcache/sessions/" home))
+         (cwd "/work/proj")
+         (parent-id "session-parent-0001")
+         (child-one "child-1")
+         (child-two "child-2")
+         (blank-id "session-blank-0001")
+         (prompt-id "session-prompt-0001")
+         (renamed-id "session-renamed-0001")
+         (nocwd-id "session-nocwd-0001")
+         (live-id "live-1")
+         (records (make-hash-table :test #'equal))
+         (row #'lispm-desktop-test--deepseek-row))
+    (cl-labels ((doc (id cwd rows &optional createdAt)
+                  (lispm-desktop-test--deepseek-json
+                   (expand-file-name (concat id ".json") sessions-dir)
+                   (lispm-desktop-test--deepseek-doc cwd rows createdAt)))
+                (touch (id time)
+                  (set-file-times (expand-file-name (concat id ".json") sessions-dir)
+                                  (seconds-to-time time))))
+      (unwind-protect
+          (progn
+            (doc parent-id cwd
+                 (list
+                  (cons 'title (funcall row "Fix build"))
+                  (cons 'subagentCatalog
+                        (funcall row
+                                 (list
+                                  (cons 'inheritedEventCount 0)
+                                  (cons 'head
+                                        (list
+                                         (cons 'values
+                                               (vector
+                                                (list (cons 'version 3)
+                                                      (cons 'childId child-one)
+                                                      (cons 'label "Catalog label")
+                                                      (cons 'name "agent-1"))
+                                                (list (cons 'version 3)
+                                                      (cons 'childId child-two)
+                                                      (cons 'label "Catalog label")
+                                                      (cons 'name "agent-2"))))
+                                         (cons 'previous
+                                               (list
+                                                (cons 'values
+                                                      (vector
+                                                       (list (cons 'version 3)
+                                                             (cons 'childId "child-0")
+                                                             (cons 'label "Old child")))))))))))
+                  (cons 'modelSelection
+                        (funcall row
+                                 (list (cons 'lastUsed
+                                             (list (cons 'provider "magpie")
+                                                   (cons 'model "group/free-pool")))
+                                       (cons 'pending nil))))))
+            (doc child-one cwd
+                 (list (cons 'subagent
+                             (funcall row
+                                      (list (cons 'identity
+                                                  (list (cons 'mode "continuable")
+                                                        (cons 'label "Own label"))))))))
+            (doc child-two cwd
+                 (list (cons 'subagent
+                             (funcall row
+                                      (list (cons 'identity
+                                                  (list (cons 'mode "continuable"))))))))
+            (doc blank-id cwd (list (cons 'title (funcall row nil))))
+            (doc prompt-id cwd
+                 (list (cons 'titleInput
+                             (funcall row
+                                      (list (cons 'first
+                                                  (list (cons 'seq 1)
+                                                        (cons 'text "  Reply with exactly OK  ")))
+                                            (cons 'count 1)
+                                            (cons 'lastSeq 1))))))
+            (doc renamed-id nil
+                 (list (cons 'title (funcall row "Original title"))
+                       (cons 'workingDirectory (funcall row cwd))))
+            (doc nocwd-id nil (list (cons 'title (funcall row "No cwd"))))
+            (with-temp-file titles
+              (let ((print-length nil) (print-level nil))
+                (prin1 (list (cons renamed-id "Renamed title")) (current-buffer))))
+            (puthash (cons 'deepseek-harness live-id)
+                     (list :agent 'deepseek-harness :id live-id :cwd cwd
+                           :title "Live title" :started 100.0 :time 200.0)
+                     records)
+            (puthash (cons 'deepseek-harness parent-id)
+                     (list :agent 'deepseek-harness :id parent-id :cwd cwd
+                           :title "Live parent" :started 50.0 :time 250.0)
+                     records)
+            (touch parent-id 1000)
+            (touch prompt-id 2000)
+            (touch child-one 700)
+            (touch child-two 600)
+            (touch renamed-id 500)
+            (touch blank-id 300)
+            (touch nocwd-id 400)
+            (let* ((lispm-desktop-deepseek-home home)
+                   (lispm-desktop-deepseek-titles-file titles)
+                   (lispm-agents-acp--records records)
+                   (sessions (lispm-desktop-deepseek--sessions))
+                   (by-id (lambda (id)
+                            (seq-find (lambda (session)
+                                        (equal (plist-get session :id) id))
+                                      sessions))))
+              (should-not (funcall by-id blank-id))
+              (should-not (funcall by-id nocwd-id))
+              (should (equal (mapcar (lambda (session) (plist-get session :id))
+                                     sessions)
+                             (list prompt-id parent-id child-one child-two
+                                   renamed-id live-id)))
+              (let ((parent (funcall by-id parent-id))
+                    (child-one-session (funcall by-id child-one))
+                    (child-two-session (funcall by-id child-two))
+                    (prompt (funcall by-id prompt-id))
+                    (renamed (funcall by-id renamed-id))
+                    (live (funcall by-id live-id)))
+                (should (equal (plist-get parent :title) "Fix build"))
+                (should (plist-get parent :deepseek-live))
+                (should-not (plist-get parent :deepseek-subagent))
+                (should-not (plist-get parent :parent))
+                (should (eql (plist-get parent :started) 1700000000.0))
+                (should (equal (plist-get child-one-session :parent) parent-id))
+                (should (equal (plist-get child-two-session :parent) parent-id))
+                (should (plist-get child-one-session :deepseek-subagent))
+                (should (plist-get child-two-session :deepseek-subagent))
+                (should (equal (plist-get child-one-session :title) "Own label"))
+                (should (equal (plist-get child-two-session :title) "Catalog label"))
+                (should-not (lispm-desktop-deepseek--resumable-p child-one-session))
+                (should (lispm-desktop-deepseek--resumable-p parent))
+                (should (equal (plist-get prompt :title) "Reply with exactly OK"))
+                (should (equal (string-trim (plist-get prompt :deepseek-first))
+                               "Reply with exactly OK"))
+                (should (equal (plist-get renamed :title) "Renamed title"))
+                (should (equal (plist-get renamed :cwd) cwd))
+                (should-not (plist-get renamed :deepseek-live))
+                (should (equal (plist-get live :title) "Live title"))
+                (should (plist-get live :deepseek-live))
+                (should-not (plist-get live :file))
+                (should (eql (plist-get live :time) 200.0))
+                (let* ((tree (lispm-agents-session-tree sessions))
+                       (node (seq-find (lambda (entry)
+                                         (equal (plist-get (car entry) :id)
+                                                parent-id))
+                                       tree)))
+                  (should node)
+                  (should (equal (sort (mapcar (lambda (entry)
+                                                 (plist-get (car entry) :id))
+                                               (cdr node))
+                                       #'string<)
+                                 (list child-one child-two))))))
+            ;; The saved model selection is read for resume.
+            (let ((lispm-desktop-deepseek-home home))
+              (should (equal (plist-get (lispm-desktop-deepseek--projcache-last-model
+                                         parent-id)
+                                        :model)
+                             "group/free-pool"))
+              (should-not (lispm-desktop-deepseek--projcache-last-model live-id))))
+        (delete-directory home t)))))
+
+(ert-deftest lispm-desktop-test-deepseek-rename-keeps-titles ()
+  "Renaming a DeepSeek session keeps its title in the desktop's file and
+updates live records and buffers."
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+        (titles (expand-file-name "titles.eld" home))
+        (records (make-hash-table :test #'equal))
+        (buffer (generate-new-buffer " *lispm-desktop-test-deepseek-rename*")))
+    (unwind-protect
+        (let ((lispm-desktop-deepseek-titles-file titles)
+              (lispm-desktop-deepseek-home home)
+              (lispm-agents-acp--records records))
+          (with-temp-file titles (insert "not a list"))
+          (should-not (lispm-desktop-deepseek--read-titles))
+          (puthash (cons 'deepseek-harness "s1")
+                   (list :agent 'deepseek-harness :id "s1" :cwd "/work" :title "Old")
+                   records)
+          (with-current-buffer buffer
+            (setq lispm-agents-buffer-agent 'deepseek-harness
+                  lispm-agents-buffer-session-id "s1"))
+          (should (equal (lispm-desktop-deepseek--rename
+                          (list :agent 'deepseek-harness :id "s1")
+                          "  New title  ")
+                         "New title"))
+          (should (equal (lispm-desktop-deepseek--read-titles)
+                         '(("s1" . "New title"))))
+          (should (equal (plist-get (gethash (cons 'deepseek-harness "s1") records)
+                                    :title)
+                         "New title"))
+          (should (equal (buffer-local-value 'lispm-agents-buffer-title buffer)
+                         "New title"))
+          (should (equal (lispm-desktop-deepseek--rename
+                          (list :agent 'deepseek-harness :id "s2")
+                          "Second")
+                         "Second"))
+          (should (equal (lispm-desktop-deepseek--read-titles)
+                         '(("s1" . "New title") ("s2" . "Second"))))
+          (should-error (lispm-desktop-deepseek--rename (list :id "s1") "   ")
+                        :type 'user-error)
+          (should-error (lispm-desktop-deepseek--rename (list :id nil) "Title")
+                        :type 'user-error))
+      (when (buffer-live-p buffer) (kill-buffer buffer))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-files-and-transcript ()
+  "DeepSeek sessions report their files, and compressed transcripts are
+decompressed into a reusable cache or left to their source."
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (cache (expand-file-name "cache/" home))
+         (id "session-file-0001")
+         (cwd "/work/proj"))
+    (unwind-protect
+        (let ((lispm-desktop-deepseek-home home)
+              (lispm-desktop-deepseek-transcript-cache-directory cache))
+          (let* ((dir (lispm-desktop-deepseek--session-directory id cwd))
+                 (projcache (lispm-desktop-deepseek--projcache-file id))
+                 (session (list :agent 'deepseek-harness :id id :cwd cwd)))
+            (make-directory (file-name-directory projcache) t)
+            (with-temp-file projcache (insert "{}\n"))
+            (make-directory dir t)
+            (let ((plain (expand-file-name "session.v4.jsonl" dir))
+                  (zstd (expand-file-name "session.v4.jsonl.zstd" dir)))
+              (with-temp-file plain (insert "{\"a\":1}\n"))
+              (with-temp-file zstd (insert "not compressed yet\n"))
+              (should (equal (lispm-desktop-deepseek--session-files session)
+                             (list projcache dir)))
+              (should (equal (lispm-desktop-deepseek--transcript
+                              (list :file plain))
+                             plain))
+              (when (executable-find "zstd")
+                (let ((source (expand-file-name "source.txt" home)))
+                  (with-temp-file source (insert "one\ntwo\n"))
+                  (should (eql 0 (call-process "zstd" nil (list :file zstd)
+                                               nil "-q" "-f" "-c" source)))
+                  (set-file-times zstd (seconds-to-time 1000))
+                  (let* ((session (list :file zstd))
+                         (out (lispm-desktop-deepseek--transcript session)))
+                    (should (string-prefix-p (expand-file-name cache) out))
+                    (should (equal (with-temp-buffer
+                                     (insert-file-contents out)
+                                     (buffer-string))
+                                   "one\ntwo\n"))
+                    ;; A newer cache is reused without decompressing again.
+                    (with-temp-file out (insert "stale\n"))
+                    (set-file-times out (time-add (seconds-to-time 1000) 10))
+                    (should (equal (lispm-desktop-deepseek--transcript session)
+                                   out))
+                    (should (equal (with-temp-buffer
+                                     (insert-file-contents out)
+                                     (buffer-string))
+                                   "stale\n"))
+                    ;; A newer source is decompressed over it.
+                    (set-file-times zstd (time-add (current-time) 3600))
+                    (should (equal (lispm-desktop-deepseek--transcript session)
+                                   out))
+                    (should (equal (with-temp-buffer
+                                     (insert-file-contents out)
+                                     (buffer-string))
+                                   "one\ntwo\n"))
+                    (should-not (directory-files (file-name-directory out) nil
+                                                 "\\.part-")))
+                  ;; Without zstd the compressed source is returned.
+                  (let ((lispm-desktop-deepseek-transcript-cache-directory
+                         (expand-file-name "cache-none/" home)))
+                    (cl-letf (((symbol-function 'executable-find)
+                               (lambda (&rest _) nil)))
+                      (should (equal (lispm-desktop-deepseek--transcript
+                                      (list :file zstd))
+                                     zstd))
+                      (should-not (file-exists-p
+                                   (expand-file-name "cache-none/" home))))))))))
+          ;; A session directory absent leaves its transcript file.
+          (let* ((lispm-desktop-deepseek-home home)
+                 (flat (expand-file-name "flat.jsonl" home))
+                 (missing-id "session-flat-0001")
+                 (projcache (lispm-desktop-deepseek--projcache-file missing-id)))
+            (with-temp-file flat (insert "{}\n"))
+            (let ((session (list :id missing-id :cwd cwd :file flat)))
+              (should (equal (lispm-desktop-deepseek--session-files session)
+                             (list flat)))
+              (make-directory (file-name-directory projcache) t)
+              (with-temp-file projcache (insert "{}\n"))
+              (should (equal (lispm-desktop-deepseek--session-files session)
+                             (list projcache flat))))
+            (should-not (lispm-desktop-deepseek--session-files
+                         (list :id "session-none" :cwd cwd :file "/no/such/file"))))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-default-model-and-options ()
+  "The ACP profile's default model is read, the configured one wins, and
+the exact opaque select value is chosen and matched."
+  (let ((patch (concat
+                "- id: acp # other\n"
+                "  config:\n"
+                "    provider: deepseek-official\n"
+                "    model: deepseek-v4-flash\n"
+                "- id: agent-default-model # magpie\n"
+                "  config:\n"
+                "    provider: magpie\n"
+                "    model: \"group/free-pool\"\n"
+                "- id: web-search\n"
+                "  config:\n"
+                "    provider: x\n"
+                "    model: y\n")))
+    (should (equal (lispm-desktop-deepseek--parse-default-model patch)
+                   '("magpie" "group/free-pool")))
+    (should (equal (lispm-desktop-deepseek--parse-default-model
+                    (concat "- id: agent-default-model\n"
+                            "  config:\n"
+                            "    provider: 'my-provider'\n"
+                            "    model: model/name # comment\n"))
+                   '("my-provider" "model/name")))
+    (should-not (lispm-desktop-deepseek--parse-default-model
+                 "- id: agent-default-model\n  config:\n    provider: only\n"))
+    (should-not (lispm-desktop-deepseek--parse-default-model
+                 "- id: something-else\n  config:\n    provider: x\n    model: y\n")))
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (file (expand-file-name "profiles/acp/cordis.patch.yml" home)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory file) t)
+          (with-temp-file file
+            (insert "- id: agent-default-model # magpie\n"
+                    "  config:\n"
+                    "    provider: magpie\n"
+                    "    model: \"group/free-pool\"\n"))
+          (let ((lispm-desktop-deepseek-home home)
+                (lispm-desktop-deepseek-default-model nil))
+            (should (equal (lispm-desktop-deepseek--default-model)
+                           '("magpie" "group/free-pool")))
+            (let ((lispm-desktop-deepseek-default-model '(" custom " " m ")))
+              (should (equal (lispm-desktop-deepseek--default-model)
+                             '("custom" "m"))))
+            (let ((lispm-desktop-deepseek-default-model '("only")))
+              (should-not (lispm-desktop-deepseek--default-model)))
+            (let ((lispm-desktop-deepseek-default-model '("" "m")))
+              (should-not (lispm-desktop-deepseek--default-model)))))
+      (delete-directory home t)))
+  (let ((exact "[\"magpie\",\"group/free-pool\"]")
+        (spaced "[ \"magpie\" , \"group/free-pool\" ]"))
+    (should (lispm-desktop-deepseek--value-matches-p
+             exact "magpie" "group/free-pool"))
+    (should (lispm-desktop-deepseek--value-matches-p
+             spaced "magpie" "group/free-pool"))
+    (should-not (lispm-desktop-deepseek--value-matches-p
+                 "[\"magpie\",\"other\"]" "magpie" "group/free-pool"))
+    (should-not (lispm-desktop-deepseek--value-matches-p
+                 "not json" "magpie" "group/free-pool"))
+    (let* ((option (list :id "model" :type "select"
+                         :options
+                         (list
+                          (list :group "DeepSeek"
+                                :options (list (list :value "[\"deepseek-official\",\"deepseek-v4-flash\"]")))
+                          (list :group "Magpie"
+                                :options (list (list :value spaced)
+                                               (list :value exact))))))
+           (spaced-only (list :id "model" :type "select"
+                              :options
+                              (list (list :group "Magpie"
+                                          :options (list (list :value spaced))))))
+           (other-only (list :id "model" :type "select"
+                             :options (list (list :value "[\"other\",\"model\"]")))))
+      (should (equal (lispm-desktop-deepseek--select-option-value
+                      option "magpie" "group/free-pool")
+                     exact))
+      (should (equal (lispm-desktop-deepseek--select-option-value
+                      spaced-only "magpie" "group/free-pool")
+                     spaced))
+      (should-not (lispm-desktop-deepseek--select-option-value
+                   other-only "magpie" "group/free-pool")))
+    (should (equal (plist-get (lispm-desktop-deepseek--model-option
+                               (list (list :id "reasoning_effort" :type "select")
+                                     (list :id "model" :type "select")))
+                              :id)
+                   "model"))
+    (should-not (lispm-desktop-deepseek--model-option
+                 (list (list :id "reasoning_effort" :type "select"))))
+    (should-not (lispm-desktop-deepseek--model-option
+                 (list (list :id "model" :type "text"))))))
+
+(ert-deftest lispm-desktop-test-deepseek-configures-model ()
+  "A new DeepSeek session selects the configured model with its exact
+option value; matching, missing or failed selections change nothing."
+  (let* ((client (lispm-desktop-test--deepseek-client :program "dsh" :state 'ready))
+         (options (lispm-desktop-test--deepseek-options))
+         (result (list :sessionId "s1" :configOptions options))
+         (lispm-desktop-deepseek-home "/nonexistent-lispm-dsh-home-for-test/")
+         (lispm-desktop-deepseek-default-model '("magpie" "group/free-pool"))
+         (calls nil)
+         (done nil))
+    (cl-letf (((symbol-function 'lispm-acp-request)
+               (lambda (c method params on-result &optional on-error timeout)
+                 (push (list c method params on-error timeout) calls)
+                 (funcall on-result (list :configOptions 'updated-options))
+                 'request-id)))
+      (lispm-desktop-deepseek--configure-session
+       client result (lambda (value) (setq done value)) 12)
+      (should (= (length calls) 1))
+      (pcase-let ((`(,c ,method ,params ,_error ,timeout) (car calls)))
+        (should (eq c client))
+        (should (equal method "session/set_config_option"))
+        (should (equal params '((sessionId . "s1")
+                                (configId . "model")
+                                (value . "[\"magpie\",\"group/free-pool\"]"))))
+        (should (equal timeout 12)))
+      (should (equal (plist-get done :configOptions) 'updated-options))
+      (should (equal (plist-get done :sessionId) "s1")))
+    ;; Already selected at the desired model.
+    (setq calls nil)
+    (let ((matching (list :sessionId "s1"
+                          :configOptions
+                          (lispm-desktop-test--deepseek-options
+                           "[\"magpie\",\"group/free-pool\"]"))))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (&rest _) (setq calls t) 'id)))
+        (lispm-desktop-deepseek--configure-session
+         client matching (lambda (value) (setq done value)) 12))
+      (should-not calls)
+      (should (equal done matching)))
+    ;; No model option, unknown model, missing desired model, failed request.
+    (dolist (case (list
+                   (list result nil)
+                   (list (list :sessionId "s1"
+                               :configOptions (list (list :id "reasoning_effort"
+                                                          :type "select")))
+                         nil)
+                   (list (list :sessionId "s1" :configOptions options)
+                         '("other" "model"))
+                   (list (list :sessionId "s1" :configOptions options)
+                         nil)))
+      (let ((calls nil))
+        (cl-letf (((symbol-function 'lispm-acp-request)
+                   (lambda (&rest _) (push 'called calls) 'id))
+                  (lispm-desktop-deepseek-default-model (nth 1 case)))
+          (lispm-desktop-deepseek--configure-session
+           client (nth 0 case) (lambda (value) (setq done value)) 12))
+        (should-not calls)
+        (should (equal done (nth 0 case)))))
+    ;; Request errors leave the session as the server made it.
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (_c _method _params _on-result on-error &optional _timeout)
+                   (setq calls t)
+                   (funcall on-error (list :code -1 :message "nope"))
+                   'id)))
+        (lispm-desktop-deepseek--configure-session
+         client result (lambda (value) (setq done value)) 12))
+      (should calls)
+      (should (equal done result)))
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (&rest _) (setq calls t) (error "boom"))))
+        (lispm-desktop-deepseek--configure-session
+         client result (lambda (value) (setq done value)) 12))
+      (should calls)
+      (should (equal done result)))
+    ;; The client's own session id is used when the result has none.
+    (let ((calls nil)
+          (client (lispm-desktop-test--deepseek-client
+                   :program "dsh" :state 'ready :session-id "client-sid")))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (_c method params on-result &optional _on-error _timeout)
+                   (push (list method params) calls)
+                   (funcall on-result (list :configOptions 'updated-options))
+                   'id)))
+        (lispm-desktop-deepseek--configure-session
+         client (list :configOptions options)
+         (lambda (value) (setq done value)) 12))
+      (should (equal (alist-get 'sessionId (cadr (car calls))) "client-sid")))))
+
+(ert-deftest lispm-desktop-test-deepseek-configures-reasoning-effort ()
+  "A new DeepSeek session selects the configured reasoning effort with its
+exact option value; a matching or unsupported selection changes nothing."
+  (let* ((client (lispm-desktop-test--deepseek-client :program "dsh" :state 'ready))
+         (options
+          (list
+           (list :id "reasoning_effort" :type "select"
+                 :currentValue ""
+                 :options
+                 (list (list :value "" :name "Provider default")
+                       (list :value "low" :name "Low")
+                       (list :value "high" :name "High")
+                       (list :value "max" :name "Max")))
+           (list :id "model" :type "select"
+                 :currentValue "[\"magpie\",\"group/free-pool\"]"
+                 :options
+                 (list (list :value "[\"magpie\",\"group/free-pool\"]")))))
+         (result (list :sessionId "s1" :configOptions options))
+         (lispm-desktop-deepseek-home "/nonexistent-lispm-dsh-home-for-test/")
+         (lispm-desktop-deepseek-default-model '("magpie" "group/free-pool"))
+         (lispm-desktop-deepseek-reasoning-effort "high")
+         (calls nil)
+         (done nil))
+    (cl-letf (((symbol-function 'lispm-acp-request)
+               (lambda (c method params on-result &optional _on-error timeout)
+                 (push (list c method params timeout) calls)
+                 (funcall on-result (list :configOptions 'updated-options))
+                 'request-id)))
+      (lispm-desktop-deepseek--configure-session
+       client result (lambda (value) (setq done value)) 12)
+      (should (= (length calls) 1))
+      (pcase-let ((`(,c ,method ,params ,timeout) (car calls)))
+        (should (eq c client))
+        (should (equal method "session/set_config_option"))
+        (should (equal params '((sessionId . "s1")
+                                (configId . "reasoning_effort")
+                                (value . "high"))))
+        (should (equal timeout 12)))
+      (should (equal (plist-get done :configOptions) 'updated-options))
+      (should (equal (plist-get done :sessionId) "s1")))
+    ;; Already selected at the configured effort.
+    (setq calls nil done nil)
+    (let ((matching
+           (list :sessionId "s1"
+                 :configOptions
+                 (list (list :id "reasoning_effort" :type "select"
+                             :currentValue "high"
+                             :options (list (list :value "high")))))))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (&rest _) (push 'called calls) 'id)))
+        (lispm-desktop-deepseek--configure-session
+         client matching (lambda (value) (setq done value)) 12))
+      (should-not calls)
+      (should (equal done matching)))
+    ;; An unsupported level, a missing option and a nil effort change nothing.
+    (dolist (case
+             (list
+              (list (list :sessionId "s1"
+                          :configOptions
+                          (list (list :id "reasoning_effort" :type "select"
+                                      :currentValue ""
+                                      :options (list (list :value "")
+                                                     (list :value "low")))))
+                    "high")
+              (list (list :sessionId "s1" :configOptions nil) "high")
+              (list result nil)))
+      (let ((calls nil)
+            (lispm-desktop-deepseek-reasoning-effort (nth 1 case))
+            (seen nil))
+        (cl-letf (((symbol-function 'lispm-acp-request)
+                   (lambda (&rest _) (push 'called calls) 'id)))
+          (lispm-desktop-deepseek--configure-session
+           client (nth 0 case) (lambda (value) (setq seen value)) 12))
+        (should-not calls)
+        (should (equal seen (nth 0 case)))))
+    ;; Request errors leave the session as the server made it.
+    (let ((calls nil)
+          (seen nil))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (_c _method _params _on-result on-error &optional _timeout)
+                   (setq calls t)
+                   (funcall on-error (list :code -1 :message "nope"))
+                   'id)))
+        (lispm-desktop-deepseek--configure-session
+         client result (lambda (value) (setq seen value)) 12))
+      (should calls)
+      (should (equal seen result)))
+    ;; A model change response supplies the reasoning option for the new model.
+    (let* ((initial
+            (list :sessionId "s1"
+                  :configOptions
+                  (list
+                   (list :id "model" :type "select"
+                         :currentValue "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+                         :options
+                         (list (list :value "[\"deepseek-official\",\"deepseek-v4-flash\"]")
+                               (list :value "[\"magpie\",\"group/free-pool\"]"))))))
+           (after-model
+            (list :configOptions
+                  (list
+                   (list :id "reasoning_effort" :type "select"
+                         :currentValue ""
+                         :options (list (list :value "")
+                                        (list :value "high"))))))
+           (calls nil)
+           (done nil))
+      (cl-letf (((symbol-function 'lispm-acp-request)
+                 (lambda (_c method params on-result &optional _on-error _timeout)
+                   (push (list method params) calls)
+                   (pcase (cdr (assq 'configId params))
+                     ("model" (funcall on-result after-model))
+                     ("reasoning_effort"
+                      (funcall on-result (list :configOptions 'final-options))))
+                   'id)))
+        (lispm-desktop-deepseek--configure-session
+         client initial (lambda (value) (setq done value)) 12))
+      (should (equal (mapcar #'car (reverse calls))
+                     '("session/set_config_option"
+                       "session/set_config_option")))
+      (should (equal (alist-get 'configId (cadr (nth 1 (reverse calls))))
+                     "reasoning_effort"))
+      (should (equal (plist-get done :configOptions) 'final-options)))))
+
+(ert-deftest lispm-desktop-test-deepseek-acp-advice ()
+  "DeepSeek's ACP sessions set the configured model after `session/new'
+and resume with `session/resume' when the server lacks `session/load'."
+  (lispm-desktop-deepseek--install-advice)
+  (let ((dsh (lispm-desktop-test--deepseek-client :program "/nix/store/x/bin/dsh"))
+        (info (lispm-desktop-test--deepseek-client
+               :agent-info (list :name "deepseek-harness-acp")))
+        (other (lispm-desktop-test--deepseek-client
+                :program "claude-code" :agent-info (list :name "claude"))))
+    (should (lispm-desktop-deepseek--client-p dsh))
+    (should (lispm-desktop-deepseek--client-p info))
+    (should-not (lispm-desktop-deepseek--client-p other))
+    (should-not (lispm-desktop-deepseek--client-p nil)))
+  (should-not (lispm-desktop-deepseek--supports-load-p
+               (lispm-desktop-test--deepseek-client)))
+  (should (lispm-desktop-deepseek--supports-load-p
+           (lispm-desktop-test--deepseek-client
+            :agent-capabilities (list :loadSession t))))
+  (should-not (lispm-desktop-deepseek--supports-load-p
+               (lispm-desktop-test--deepseek-client
+                :agent-capabilities (list :loadSession :false))))
+  (should (lispm-desktop-deepseek--supports-resume-p
+           (lispm-desktop-test--deepseek-client
+            :agent-capabilities
+            (list :sessionCapabilities (list :resume nil :list nil)))))
+  (should-not (lispm-desktop-deepseek--supports-resume-p
+               (lispm-desktop-test--deepseek-client
+                :agent-capabilities
+                (list :sessionCapabilities (list :list nil)))))
+  (should-not (lispm-desktop-deepseek--supports-resume-p
+               (lispm-desktop-test--deepseek-client
+                :agent-capabilities (list :sessionCapabilities nil))))
+  ;; The advice is installed once.
+  (dolist (symbol '(lispm-acp-session-new lispm-acp-session-load))
+    (let ((count 0))
+      (advice-mapc (lambda (&rest _) (cl-incf count)) symbol)
+      (should (= count 1))))
+  ;; session/new configures the model only for DeepSeek.
+  (let ((lispm-desktop-deepseek-default-model '("magpie" "group/free-pool"))
+        (lispm-desktop-deepseek-home "/nonexistent-lispm-dsh-home-for-test/")
+        (client (lispm-desktop-test--deepseek-client
+                 :program "dsh" :state 'starting))
+        (calls nil)
+        (seen nil))
+    (cl-letf (((symbol-function 'lispm-acp-request)
+               (lambda (_c method params on-result &optional _on-error _timeout)
+                 (push (list method params) calls)
+                 (pcase method
+                   ("session/new"
+                    (funcall on-result
+                             (list :sessionId "new-1"
+                                   :configOptions
+                                   (lispm-desktop-test--deepseek-options))))
+                   ("session/set_config_option"
+                    (funcall on-result (list :configOptions 'updated-options)))
+                   (_ (error "Unexpected ACP request: %s" method)))
+                 'id)))
+      (lispm-acp-session-new client "/work/proj/" nil
+                             (lambda (result) (setq seen result)))
+      (should (equal (mapcar #'car (reverse calls))
+                     '("session/new" "session/set_config_option")))
+      (should (equal (cdr (assq 'cwd (cadr (car (reverse calls)))))
+                     "/work/proj"))
+      (should (equal (cdr (assq 'sessionId (cadr (cadr (reverse calls)))))
+                     "new-1"))
+      (should (equal (plist-get seen :configOptions) 'updated-options))
+      (should (equal (lispm-acp-client-session-id client) "new-1"))
+      (should (eq (lispm-acp-client-state client) 'ready))))
+  (let ((client (lispm-desktop-test--deepseek-client
+                 :program "other" :state 'starting))
+        (calls nil)
+        (seen nil))
+    (cl-letf (((symbol-function 'lispm-acp-request)
+               (lambda (_c method params on-result &optional _on-error _timeout)
+                 (push method calls)
+                 (funcall on-result
+                          (list :sessionId "other-1"
+                                :configOptions (lispm-desktop-test--deepseek-options)))
+                 'id)))
+      (lispm-acp-session-new client "/work/proj/" nil
+                             (lambda (result) (setq seen result)))
+      (should (equal calls '("session/new")))
+      (should (equal (plist-get seen :configOptions)
+                     (lispm-desktop-test--deepseek-options)))))
+  ;; An error from session/new passes through without configuring.
+  (let ((client (lispm-desktop-test--deepseek-client
+                 :program "dsh" :state 'starting))
+        (calls nil)
+        (error-seen nil))
+    (cl-letf (((symbol-function 'lispm-acp-request)
+               (lambda (_c method _params _on-result on-error &optional _timeout)
+                 (push method calls)
+                 (funcall on-error '(:message "bad"))
+                 'id)))
+      (lispm-acp-session-new client "/work/proj/" nil nil
+                             (lambda (err) (setq error-seen err)))
+      (should (equal calls '("session/new")))
+      (should (equal error-seen '(:message "bad")))))
+  ;; session/load becomes session/resume for DeepSeek without loadSession.
+  (let* ((lispm-desktop-deepseek-default-model '("magpie" "group/free-pool"))
+         (home (make-temp-file "lispm-desktop-test-dsh-" t)))
+    (unwind-protect
+        (let ((lispm-desktop-deepseek-home home))
+          (let* ((client (lispm-desktop-test--deepseek-client
+                          :program "dsh"
+                          :state 'starting
+                          :agent-capabilities
+                          (list :sessionCapabilities (list :resume nil :list nil))))
+                 (calls nil)
+                 (seen nil))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c method params on-result &optional _on-error _timeout)
+                         (push (list method params) calls)
+                         (pcase method
+                           ("session/resume"
+                            (funcall on-result
+                                     (list :configOptions
+                                           (lispm-desktop-test--deepseek-options))))
+                           ("session/set_config_option"
+                            (funcall on-result (list :configOptions 'resumed-options)))
+                           (_ (error "Unexpected ACP request: %s" method)))
+                         'id)))
+              (lispm-acp-session-load client "resume-1" "/work/proj/" nil
+                                      (lambda (result) (setq seen result)))
+              (should (equal (mapcar #'car (reverse calls))
+                             '("session/resume" "session/set_config_option")))
+              (let ((params (cadr (car (reverse calls)))))
+                (should (equal (cdr (assq 'sessionId params)) "resume-1"))
+                (should (equal (cdr (assq 'cwd params)) "/work/proj"))
+                (should (equal (cdr (assq 'mcpServers params)) [])))
+              (should (equal (plist-get seen :configOptions) 'resumed-options))
+              (should (equal (lispm-acp-client-session-id client) "resume-1"))
+              (should (eq (lispm-acp-client-state client) 'ready))))
+          ;; A saved model selection is not overridden on resume.
+          (let* ((id "resume-saved")
+                 (projcache (lispm-desktop-deepseek--projcache-file id))
+                 ;; Lispm deepseek default home is the temp one now.
+                 (client (lispm-desktop-test--deepseek-client
+                          :program "dsh"
+                          :state 'starting
+                          :agent-capabilities
+                          (list :sessionCapabilities (list :resume nil))))
+                 (calls nil)
+                 (seen nil))
+            (lispm-desktop-test--deepseek-json
+             projcache
+             (list (cons 'version 1)
+                   (cons 'record
+                         (list (cons 'rows
+                                     (list (cons 'modelSelection
+                                                 (list (cons 'ver 3)
+                                                       (cons 'seq 1)
+                                                       (cons 'val
+                                                             (list
+                                                              (cons 'lastUsed
+                                                                    (list (cons 'provider "saved")
+                                                                          (cons 'model "saved-model")))
+                                                              (cons 'pending nil)))))))))))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c method params on-result &optional _on-error _timeout)
+                         (push (list method params) calls)
+                         (pcase method
+                           ("session/resume"
+                            (funcall on-result
+                                     (list :configOptions
+                                           (list
+                                            (list :id "reasoning_effort"
+                                                  :type "select"
+                                                  :currentValue ""
+                                                  :options
+                                                  (list (list :value "")
+                                                        (list :value "high")))
+                                            (list :id "model" :type "select"
+                                                  :currentValue
+                                                  "[\"saved\",\"saved-model\"]"
+                                                  :options
+                                                  (list (list :value
+                                                              "[\"saved\",\"saved-model\"]")))))))
+                           ("session/set_config_option"
+                            (should (equal (cdr (assq 'configId params))
+                                           "reasoning_effort"))
+                            (funcall on-result (list :configOptions 'kept-options)))
+                           (_ (error "Unexpected ACP request: %s" method)))
+                         'id)))
+              (lispm-acp-session-load client id "/work/proj/" nil
+                                      (lambda (result) (setq seen result)))
+              (should (equal (mapcar #'car (reverse calls))
+                             '("session/resume" "session/set_config_option")))
+              (should (equal (plist-get seen :configOptions) 'kept-options))
+              (should (equal (lispm-acp-client-session-id client) id))))
+          ;; A saved reasoning effort is not overridden on resume either.
+          (let* ((id "resume-saved-reasoning")
+                 (projcache (lispm-desktop-deepseek--projcache-file id))
+                 (client (lispm-desktop-test--deepseek-client
+                          :program "dsh"
+                          :state 'starting
+                          :agent-capabilities
+                          (list :sessionCapabilities (list :resume nil))))
+                 (calls nil)
+                 (seen nil))
+            (lispm-desktop-test--deepseek-json
+             projcache
+             (list (cons 'version 1)
+                   (cons 'record
+                         (list (cons 'rows
+                                     (list (cons 'modelSelection
+                                                 (list (cons 'ver 3)
+                                                       (cons 'seq 1)
+                                                       (cons 'val
+                                                             (list
+                                                              (cons 'lastUsed
+                                                                    (list
+                                                                     (cons 'provider "saved")
+                                                                     (cons 'model "saved-model")
+                                                                     (cons 'reasoningEffort "low")))
+                                                              (cons 'pending nil)))))))))))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c method params on-result &optional _on-error _timeout)
+                         (push (list method params) calls)
+                         (should (equal method "session/resume"))
+                         (funcall on-result (list :configOptions 'kept-options))
+                         'id)))
+              (lispm-acp-session-load client id "/work/proj/" nil
+                                      (lambda (result) (setq seen result)))
+              (should (equal (mapcar #'car calls) '("session/resume")))
+              (should (equal (plist-get seen :configOptions) 'kept-options))))
+          ;; A server with loadSession keeps session/load.
+          (let* ((client (lispm-desktop-test--deepseek-client
+                          :program "dsh"
+                          :state 'starting
+                          :agent-capabilities
+                          (list :loadSession t
+                                :sessionCapabilities (list :resume nil))))
+                 (calls nil))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c method params on-result &optional _on-error _timeout)
+                         (push (list method params) calls)
+                         (funcall on-result (list :sessionId "loaded-1"))
+                         'id)))
+              (lispm-acp-session-load client "loaded-1" "/work/proj/" nil
+                                      (lambda (_result) nil))
+              (should (equal (mapcar #'car calls) '("session/load")))))
+          ;; Another agent keeps session/load.
+          (let* ((client (lispm-desktop-test--deepseek-client
+                          :program "other"
+                          :state 'starting
+                          :agent-capabilities
+                          (list :sessionCapabilities (list :resume nil))))
+                 (calls nil))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c method params on-result &optional _on-error _timeout)
+                         (push (list method params) calls)
+                         (funcall on-result (list :sessionId "loaded-2"))
+                         'id)))
+              (lispm-acp-session-load client "loaded-2" "/work/proj/" nil
+                                      (lambda (_result) nil))
+              (should (equal (mapcar #'car calls) '("session/load")))))
+          ;; A resume error reaches the caller.
+          (let* ((client (lispm-desktop-test--deepseek-client
+                          :program "dsh"
+                          :state 'starting
+                          :agent-capabilities
+                          (list :sessionCapabilities (list :resume nil))))
+                 (error-seen nil))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c _method _params _on-result on-error &optional _timeout)
+                         (funcall on-error '(:message "cannot resume"))
+                         'id)))
+              (lispm-acp-session-load client "resume-err" "/work/proj/" nil nil
+                                      (lambda (err) (setq error-seen err)))
+              (should (equal error-seen '(:message "cannot resume"))))))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-in-agent-lists ()
+  "DeepSeek Harness appears in the agents' toolbar and menus, and its
+sessions and helpers work through the agent registry."
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (cwd "/work/proj")
+         (id "session-demo-0001")
+         (projcache (expand-file-name
+                     (concat id ".json")
+                     (expand-file-name "storages/session_projcache/sessions/" home)))
+         (records (make-hash-table :test #'equal)))
+    (unwind-protect
+        (progn
+          (lispm-desktop-test--deepseek-json
+           projcache
+           (lispm-desktop-test--deepseek-doc
+            cwd (list (cons 'title
+                            (lispm-desktop-test--deepseek-row "Demo")))))
+          (let ((lispm-agents-defined nil)
+                (lispm-agents--keys nil)
+                (lispm-agents-key-maps (list 'lispm-agents-map))
+                (lispm-agents-map (make-sparse-keymap))
+                (lispm-agents-changed-hook nil)
+                (lispm-agents-acp--configs (make-hash-table :test #'eq))
+                (lispm-agents-acp--records records)
+                (lispm-desktop-conversation-modes nil)
+                (lispm-desktop-deepseek-home home)
+                (lispm-desktop-deepseek-titles-file (expand-file-name "titles.eld" home))
+                (lispm-desktop-agent-list--last-used nil))
+            (cl-letf (((symbol-function 'executable-find)
+                       (lambda (program &rest _)
+                         (and (equal program "dsh") "/usr/bin/dsh")))
+                      ((symbol-function 'lispm-agents-live-buffers) (lambda () nil)))
+              (lispm-desktop-setup-deepseek)
+              (should (equal (mapcar #'car (lispm-agents-available))
+                             '(deepseek-harness)))
+              (let* ((available (lispm-agents-available))
+                     (toolbar (lispm-desktop-agent-list--toolbar-actions
+                               available nil nil))
+                     (sessions (funcall #'lispm-desktop-deepseek--sessions))
+                     (items (lispm-desktop-agent-list--new-menu-items
+                             available sessions nil)))
+                (should (equal (nth 1 (car toolbar))
+                               'lispm-agents-deepseek-harness-new))
+                (should (equal (nth 2 (car toolbar))
+                               "New DeepSeek Harness session in the current project"))
+                (should (= (length items) 1))
+                (should (string-search "DeepSeek Harness"
+                                       (plist-get (car items) :label)))
+                (should (equal (plist-get (car items) :key) "d"))
+                (should (functionp (plist-get (car items) :action)))
+                (should (= (length sessions) 1))
+                (let ((session (car sessions)))
+                  (should (equal (plist-get session :id) id))
+                  (should (equal (plist-get session :title) "Demo"))
+                  (should (equal (lispm-agents-short-id session) "demo-000"))
+                  (should (lispm-agents-session-resumable-p session))
+                  (should (equal (lispm-agents--session-files session)
+                                 (list projcache)))
+                  (should (equal (lispm-agents--rename session "Renamed")
+                                 "Renamed"))
+                  (should (equal (cdr (assoc id (lispm-desktop-deepseek--read-titles)))
+                                 "Renamed"))
+                  (should (equal (plist-get
+                                  (car (funcall #'lispm-desktop-deepseek--sessions))
+                                  :title)
+                                 "Renamed"))))
+              (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) nil)))
+                (should-not (lispm-agents-available))))))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-home-and-environment ()
+  "DeepSeek Harness home honors the custom value, DSH_HOME, and defaults;
+blank values count as unset and tildes expand as DeepSeek Harness does."
+  (let ((process-environment (copy-sequence process-environment))
+        (lispm-desktop-deepseek-home nil))
+    (setenv "DSH_HOME" "/env/dsh")
+    (should (equal (lispm-desktop-deepseek--home) "/env/dsh/"))
+    (let ((lispm-desktop-deepseek-home "/custom/dsh"))
+      (should (equal (lispm-desktop-deepseek--home) "/custom/dsh/")))
+    (let ((lispm-desktop-deepseek-home "   "))
+      (should (equal (lispm-desktop-deepseek--home) "/env/dsh/")))
+    (dolist (blank '("" "   "))
+      (setenv "DSH_HOME" blank)
+      (should (equal (lispm-desktop-deepseek--home)
+                     (file-name-as-directory
+                      (expand-file-name "~/.dsh")))))
+    (setenv "DSH_HOME" "~/dsh")
+    (should (equal (lispm-desktop-deepseek--home)
+                   (file-name-as-directory (expand-file-name "~/dsh"))))
+    (setenv "DSH_HOME" "~\\dsh")
+    (should (equal (lispm-desktop-deepseek--home)
+                   (file-name-as-directory (expand-file-name "~/dsh"))))
+    (setenv "DSH_HOME" "/env/dsh/")
+    (should (equal (lispm-desktop-deepseek--home) "/env/dsh/"))))
+
+(ert-deftest lispm-desktop-test-deepseek-catalog-order-and-json-dirs ()
+  "Subagent catalog chunks are read oldest first, and a directory named
+like a projection cache file is not read as one."
+  (let* ((oldest (list :values (list (list :childId "a1" :label "Old 1")
+                                     (list :childId "a2" :label "Old 2"))))
+         (middle (list :values (list (list :childId "b1" :label "New 1"))
+                       :previous oldest))
+         (newest (list :values (list (list :childId "c1" :label "Newest"))
+                       :previous middle))
+         (catalog (list :inheritedEventCount 0 :head newest))
+         (rows (list :subagentCatalog (list :val catalog))))
+    (should (equal
+             (mapcar (lambda (entry) (plist-get entry :childId))
+                     (lispm-desktop-deepseek--catalog-entries rows))
+             '("a1" "a2" "b1" "c1"))))
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (id "session-catalog-parent")
+         (sessions-dir (expand-file-name
+                        "storages/session_projcache/sessions/" home)))
+    (unwind-protect
+        (progn
+          (lispm-desktop-test--deepseek-json
+           (expand-file-name (concat id ".json") sessions-dir)
+           (lispm-desktop-test--deepseek-doc
+            "/work/proj"
+            (list (cons 'title (lispm-desktop-test--deepseek-row "Parent")))))
+          (make-directory (expand-file-name "not-a-file.json" sessions-dir) t)
+          (let ((lispm-desktop-deepseek-home home)
+                (lispm-desktop-deepseek-titles-file
+                 (expand-file-name "titles.eld" home)))
+            (should (equal
+                     (mapcar (lambda (session) (plist-get session :id))
+                             (lispm-desktop-deepseek--sessions))
+                     (list id)))))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-select-option-non-ascii ()
+  "Non-ASCII model values match their exact canonical JSON spelling,
+even when a differently spaced value comes first, and encode on the wire."
+  (let* ((exact (decode-coding-string
+                 (json-serialize (vector "深度求索" "模型-1")) 'utf-8))
+         (spaced (decode-coding-string
+                  (json-serialize (vector " 深度求索 " "模型-1")) 'utf-8))
+         (wire (decode-coding-string
+                (json-serialize
+                 (vector (list (cons 'value spaced) (cons 'name "Spaced"))
+                         (list (cons 'value exact) (cons 'name "Exact"))))
+                'utf-8))
+         (parsed (json-parse-string wire
+                                    :object-type 'plist :array-type 'list))
+         (option (list :id "model" :type "select"
+                       :options parsed))
+         (selected (lispm-desktop-deepseek--select-option-value
+                    option "深度求索" "模型-1")))
+    (should (multibyte-string-p selected))
+    (should (equal selected exact))
+    (should-not (equal selected spaced))
+    (should (stringp
+             (lispm-acp-encode-message
+              `((method . "session/set_config_option")
+                (params . ((sessionId . "s1")
+                           (configId . "model")
+                           (value . ,selected))))))))
+  (let* ((exact (decode-coding-string
+                 (json-serialize (vector "深度求索" "模型-1")) 'utf-8))
+         (spaced (decode-coding-string
+                  (json-serialize (vector " 深度求索 " "模型-1")) 'utf-8))
+         (wire (decode-coding-string
+                (json-serialize
+                 (vector (list (cons 'value spaced) (cons 'name "Spaced"))
+                         (list (cons 'value exact) (cons 'name "Exact"))))
+                'utf-8))
+         (parsed (json-parse-string wire
+                                    :object-type 'plist :array-type 'list))
+         (options (list (list :id "model" :type "select"
+                              :currentValue "[\"other\",\"model\"]"
+                              :options parsed)))
+         (client (lispm-desktop-test--deepseek-client
+                  :program "dsh" :state 'ready))
+         (lispm-desktop-deepseek-home "/nonexistent-lispm-dsh-home-for-test/")
+         (lispm-desktop-deepseek-default-model '("深度求索" "模型-1"))
+         (seen nil)
+         (done nil))
+    (cl-letf (((symbol-function 'lispm-acp-request)
+               (lambda (_client _method params on-result &optional _on-error
+                                _timeout)
+                 (setq seen params)
+                 (funcall on-result (list :configOptions 'updated))
+                 'id)))
+      (lispm-desktop-deepseek--configure-session
+       client (list :sessionId "s1" :configOptions options)
+       (lambda (result) (setq done result))
+       12))
+    (should (equal (cdr (assq 'value seen)) exact))
+    ;; The exact value is also sent through the ACP encoder.
+    (should (equal (cdr (assq 'value seen)) exact))
+    (should (stringp (lispm-acp-encode-message
+                      `((sessionId . "s1")
+                        (configId . "model")
+                        (value . ,(cdr (assq 'value seen)))))))
+    (should (equal (plist-get done :configOptions) 'updated))))
+
+(ert-deftest lispm-desktop-test-deepseek-pending-model-and-resume ()
+  "A pending saved model selection is used as DeepSeek Harness uses it,
+and an explicit false `session/resume' capability is not supported."
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (sessions-dir (expand-file-name
+                        "storages/session_projcache/sessions/" home)))
+    (unwind-protect
+        (let ((lispm-desktop-deepseek-home home))
+          (dolist (case '(("pending-only" (:pending (:provider "p" :model "m")))
+                          ("last-only" (:lastUsed (:provider "l" :model "m")))
+                          ("both" (:pending (:provider "p" :model "m")
+                                            :lastUsed (:provider "l" :model "m")))
+                          ("pending-null" (:pending nil
+                                                    :lastUsed (:provider "l" :model "m")))))
+            (lispm-desktop-test--deepseek-json
+             (expand-file-name (concat (car case) ".json") sessions-dir)
+             (list (cons 'version 1)
+                   (cons 'record
+                         (list (cons 'rows
+                                     (list (cons 'modelSelection
+                                                 (list (cons 'ver 3)
+                                                       (cons 'seq 1)
+                                                       (cons 'val (cadr case)))))))))))
+          (should (equal (plist-get (lispm-desktop-deepseek--projcache-last-model
+                                     "pending-only")
+                                    :provider)
+                         "p"))
+          (should (equal (plist-get (lispm-desktop-deepseek--projcache-last-model
+                                     "last-only")
+                                    :provider)
+                         "l"))
+          (should (equal (plist-get (lispm-desktop-deepseek--projcache-last-model
+                                     "both")
+                                    :provider)
+                         "p"))
+          (should (equal (plist-get (lispm-desktop-deepseek--projcache-last-model
+                                     "pending-null")
+                                    :provider)
+                         "l")))
+      (delete-directory home t)))
+  (should-not (lispm-desktop-deepseek--supports-resume-p
+               (lispm-desktop-test--deepseek-client
+                :agent-capabilities
+                (list :sessionCapabilities (list :resume :false)))))
+  (should (lispm-desktop-deepseek--supports-resume-p
+           (lispm-desktop-test--deepseek-client
+            :agent-capabilities
+            (list :sessionCapabilities (list :resume nil)))))
+  ;; A pending-only saved selection is not overridden on resume.
+  (let* ((home (make-temp-file "lispm-desktop-test-dsh-" t))
+         (id "resume-pending"))
+    (unwind-protect
+        (let ((lispm-desktop-deepseek-home home)
+              (lispm-desktop-deepseek-default-model '("magpie" "group/free-pool"))
+              (calls nil)
+              (seen nil))
+          (lispm-desktop-test--deepseek-json
+           (expand-file-name (concat id ".json")
+                             (expand-file-name
+                              "storages/session_projcache/sessions/" home))
+           (list (cons 'version 1)
+                 (cons 'record
+                       (list (cons 'rows
+                                   (list (cons 'modelSelection
+                                               (list (cons 'ver 3)
+                                                     (cons 'seq 1)
+                                                     (cons 'val
+                                                           (list
+                                                            (cons 'pending
+                                                                  (list
+                                                                   (cons 'provider
+                                                                         "other")
+                                                                   (cons 'model
+                                                                         "m")))))))))))))
+          (lispm-desktop-deepseek--install-advice)
+          (let ((client (lispm-desktop-test--deepseek-client
+                         :program "dsh" :state 'starting
+                         :agent-capabilities
+                         (list :sessionCapabilities (list :resume nil)))))
+            (cl-letf (((symbol-function 'lispm-acp-request)
+                       (lambda (_c method params on-result
+                                   &optional _on-error _timeout)
+                         (push (list method params) calls)
+                         (if (equal method "session/resume")
+                             (funcall on-result
+                                      (list :configOptions
+                                            (lispm-desktop-test--deepseek-options)))
+                           (error "Unexpected ACP request: %s" method))
+                         'id)))
+              (lispm-acp-session-load client id "/work/proj/" nil
+                                      (lambda (result) (setq seen result)))
+              (should (equal (mapcar #'car calls) '("session/resume")))
+              (should seen)
+              (should (equal (plist-get seen :configOptions)
+                             (lispm-desktop-test--deepseek-options))))))
+      (delete-directory home t))))
+
+(ert-deftest lispm-desktop-test-deepseek-yaml-scalars-and-indent ()
+  "YAML scalars decode quotes and escapes, and nested config keys do not
+stand in for the model's own provider and model."
+  (should (equal (lispm-desktop-deepseek--yaml-scalar "\"a\\\"b\"")
+                 "a\"b"))
+  (should (equal (lispm-desktop-deepseek--yaml-scalar "\"a\\\\b\"")
+                 "a\\b"))
+  (should (equal (lispm-desktop-deepseek--yaml-scalar "\"line\\nnext\"")
+                 "line\nnext"))
+  (should (equal (lispm-desktop-deepseek--yaml-scalar "'it''s'")
+                 "it's"))
+  (should (equal (lispm-desktop-deepseek--yaml-scalar "\"p\" # c") "p"))
+  (should (equal (lispm-desktop-deepseek--yaml-scalar "model/name # c")
+                 "model/name"))
+  (should-not (lispm-desktop-deepseek--yaml-scalar ""))
+  (should-not (lispm-desktop-deepseek--yaml-scalar "\"abc"))
+  (should-not (lispm-desktop-deepseek--yaml-scalar "'abc"))
+  (should (equal (lispm-desktop-deepseek--parse-default-model
+                  (concat "- id: agent-default-model\n"
+                          "  config:\n"
+                          "    nested:\n"
+                          "      provider: bad\n"
+                          "      model: bad\n"
+                          "    provider: magpie\n"
+                          "    model: \"a\\\"b\"\n"))
+                 '("magpie" "a\"b")))
+  (should-not (lispm-desktop-deepseek--parse-default-model
+               (concat "- id: agent-default-model\n"
+                       "  config:\n"
+                       "    nested:\n"
+                       "      provider: bad\n"
+                       "      model: bad\n")))
+  (should (equal (lispm-desktop-deepseek--parse-default-model
+                  (concat "- id: agent-default-model\n"
+                          "  config:\n"
+                          "    # comment\n"
+                          "    provider: p # comment\n"
+                          "    model: m\n"))
+                 '("p" "m"))))
+
+(ert-deftest lispm-desktop-test-deepseek-new-session-opened-time ()
+  "A new DeepSeek Harness session records its opening time once the ACP
+server names it."
+  (let* ((dir (make-temp-file "lispm-desktop-test-dsh-" t))
+         (state (expand-file-name "state.eld" dir))
+         (client (lispm-desktop-test--deepseek-client
+                  :program "dsh" :state 'starting))
+         (sess (lispm-agents-acp-session--make
+                :agent 'deepseek-harness :client client
+                :directory "/work/proj/"))
+         (buffer (generate-new-buffer " *lispm-deepseek-new-opened*"))
+         (launched 1234.5)
+         (seen nil))
+    (unwind-protect
+        (let ((lispm-agents-state-file state)
+              (lispm-agents-opened-times nil)
+              (lispm-agents--archived 'unloaded)
+              (lispm-desktop-deepseek-home "/nonexistent-lispm-dsh-home-for-test/")
+              (lispm-desktop-deepseek-default-model nil))
+          (lispm-desktop-deepseek--install-advice)
+          (with-current-buffer buffer
+            (setq lispm-agents-buffer-agent 'deepseek-harness
+                  lispm-agents-buffer-session-id nil
+                  lispm-agents-buffer-launched launched
+                  lispm-agents-acp--session sess))
+          (cl-letf (((symbol-function 'lispm-acp-request)
+                     (lambda (_client method _params on-result
+                                      &optional _on-error _timeout)
+                       (should (equal method "session/new"))
+                       (funcall on-result (list :sessionId "new-opened-1"))
+                       'id)))
+            (lispm-acp-session-new
+             client "/work/proj/" nil
+             (lambda (result)
+               (setq seen result)
+               (with-current-buffer buffer
+                 (setq lispm-agents-buffer-session-id
+                       (plist-get result :sessionId))))))
+          (should (equal (plist-get seen :sessionId) "new-opened-1"))
+          (should (equal (lispm-acp-client-session-id client)
+                         "new-opened-1"))
+          (let* ((key (lispm-agents-session-key
+                       (list :agent 'deepseek-harness :id "new-opened-1")))
+                 (opened (plist-get (lispm-agents--read-state) :opened)))
+            (should (eql (cdr (assoc key opened)) launched))
+            (should (eql (buffer-local-value 'lispm-agents-buffer-launched
+                                             buffer)
+                         launched)))
+          ;; Without a matching live buffer nothing is recorded.
+          (let ((count (length (plist-get (lispm-agents--read-state) :opened)))
+                (other (lispm-desktop-test--deepseek-client
+                        :program "dsh" :state 'starting)))
+            (lispm-desktop-deepseek--record-new-session-opened other)
+            (should (= (length (plist-get (lispm-agents--read-state) :opened))
+                       count))))
+      (when (buffer-live-p buffer) (kill-buffer buffer))
+      (delete-directory dir t))))
+
+(ert-deftest lispm-desktop-test-deepseek-rename-messages-translate ()
+  "The rename errors are shown in the language spoken."
+  (let ((lispm-desktop-language 'zh-Hans))
+    (should (equal
+             (error-message-string
+              (should-error (lispm-desktop-deepseek--rename (list :id nil) "Title")
+                            :type 'user-error))
+             "会话没有 ID"))
+    (should (equal
+             (error-message-string
+              (should-error (lispm-desktop-deepseek--rename (list :id "s1") "  ")
+                            :type 'user-error))
+             "标题不能为空"))))
+
+(ert-deftest lispm-desktop-test-deepseek-acp-typed-prompt ()
+  "ACP buffers get a typed prompt below the transcript: printable keys,
+newlines, deletion and RET send the draft with `lispm-agents-acp-deliver'.
+The transcript stays read-only and new output appears above the prompt."
+  (lispm-desktop-deepseek--install-acp-composer)
+  (let* ((buffer (generate-new-buffer " *lispm-deepseek-typed-prompt*"))
+         (client (lispm-desktop-test--deepseek-client
+                  :program "dsh" :state 'ready :session-id "s1"))
+         (sess (lispm-agents-acp-session--make
+                :agent 'deepseek-harness :client client
+                :directory "/work/proj/"))
+         (delivered nil))
+    (unwind-protect
+        (with-current-buffer buffer
+          (setq lispm-agents-buffer-agent 'deepseek-harness
+                lispm-agents-acp--session sess)
+          (lispm-agents-acp-mode)
+          (should lispm-desktop-deepseek--acp-input-mode)
+          (should-not buffer-read-only)
+          (should (equal (lispm-desktop-deepseek--acp-input) ""))
+          (should (equal (key-binding "a")
+                         #'lispm-desktop-deepseek--acp-self-insert))
+          (should (equal (key-binding "é")
+                         #'lispm-desktop-deepseek--acp-self-insert))
+          (should (equal (key-binding (kbd "RET"))
+                         #'lispm-desktop-deepseek--acp-submit))
+          (should (equal (key-binding (kbd "C-j"))
+                         #'lispm-desktop-deepseek--acp-newline))
+          (should (equal (key-binding (kbd "DEL"))
+                         #'lispm-desktop-deepseek--acp-backspace))
+          (should (equal (key-binding (kbd "C-c C-a"))
+                         #'lispm-agents-acp-approve))
+          ;; Typing through the active bindings edits the draft only.
+          (let ((last-command-event ?h))
+            (call-interactively (key-binding "h")))
+          (let ((last-command-event ?i))
+            (call-interactively (key-binding "i")))
+          (call-interactively (key-binding (kbd "C-j")))
+          (let ((last-command-event ?x))
+            (call-interactively (key-binding "x")))
+          (call-interactively (key-binding (kbd "DEL")))
+          (let ((last-command-event ?!))
+            (call-interactively (key-binding "!")))
+          (should (equal (lispm-desktop-deepseek--acp-input) "hi\n!"))
+          ;; New transcript output is inserted before the prompt, read-only.
+          (lispm-agents-acp--append buffer "REPLY\n" 'bold t)
+          (should (string-match-p "REPLY\n.*λ >> hi\n!" (buffer-string)))
+          (should (equal (lispm-desktop-deepseek--acp-input) "hi\n!"))
+          (goto-char (1+ (point-min)))
+          (should-error (insert "NOPE") :type 'text-read-only)
+          ;; RET sends the draft and clears it.
+          (goto-char (point-min))
+          (cl-letf (((symbol-function 'lispm-agents-acp-deliver)
+                     (lambda (target text &optional _callback)
+                       (setq delivered (list target text))
+                       t)))
+            (call-interactively (key-binding (kbd "RET"))))
+          (should (equal delivered (list buffer "hi\n!")))
+          (should (equal (lispm-desktop-deepseek--acp-input) ""))
+          (should (string-suffix-p "λ >> " (buffer-string)))
+          ;; A failed delivery restores the draft so it is not lost.
+          (goto-char (point-max))
+          (insert "keep me")
+          (cl-letf (((symbol-function 'lispm-agents-acp-deliver)
+                     (lambda (&rest _)
+                       (user-error "delivery failed"))))
+            (should-error (call-interactively (key-binding (kbd "RET")))
+                          :type 'user-error))
+          (should (equal (lispm-desktop-deepseek--acp-input) "keep me")))
+      (kill-buffer buffer))))
+
+(ert-deftest lispm-desktop-test-deepseek-acp-thought-chunks ()
+  "ACP thought chunks appear above the typed prompt in the thought face,
+with one marker per reasoning run and a newline before the answer."
+  (lispm-desktop-deepseek--install-acp-composer)
+  (let* ((buffer (generate-new-buffer " *lispm-deepseek-thought*"))
+         (client (lispm-desktop-test--deepseek-client
+                  :program "dsh" :state 'ready :session-id "s1"))
+         (sess (lispm-agents-acp-session--make
+                :agent 'deepseek-harness :client client
+                :directory "/work/proj/")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (setq lispm-agents-buffer-agent 'deepseek-harness
+                lispm-agents-acp--session sess)
+          (lispm-agents-acp-mode)
+          (let ((lispm-agents-acp-render-interval nil))
+            (lispm-agents-acp--handle-update
+             buffer client
+             (list :kind 'agent_thought_chunk :text "THINK one "))
+            (lispm-agents-acp--handle-update
+             buffer client
+             (list :kind 'agent_thought_chunk :text "two"))
+            (lispm-agents-acp--handle-update
+             buffer client
+             (list :kind 'agent_message_chunk :text "ANSWER")))
+          (let ((text (buffer-string)))
+            (should (string-match-p
+                     "✻ THINK one two\nANSWER\n?λ >> " text))
+            (should (= (how-many "✻ " (point-min) (point-max)) 1))
+            (goto-char (point-min))
+            (search-forward "✻ ")
+            (should (eq (get-text-property (point) 'face)
+                        'lispm-desktop-deepseek-thought))
+            (search-forward "ANSWER")
+            (should (null (get-text-property (1- (point)) 'face)))
+            (goto-char (point-min))
+            (should-error (insert "NOPE") :type 'text-read-only))
+          (should (equal (lispm-desktop-deepseek--acp-input) "")))
+      (kill-buffer buffer))))
 
 (provide 'lispm-desktop-test)
 ;;; lispm-desktop-test.el ends here

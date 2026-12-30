@@ -196,6 +196,7 @@
 (require 'lispm-desktop-bar)
 (require 'lispm-agents-claude)
 (require 'lispm-agents-codex)
+(require 'lispm-desktop-deepseek)
 (require 'lispm-desktop-kernel)
 
 (defvar nerd-icons-font-family)
@@ -388,6 +389,7 @@ window configuration after unlock exposes `*scratch*'."
         (lispm-desktop-auth-ensure))))
   (lispm-agents-setup-claude)
   (lispm-agents-setup-codex)
+  (lispm-desktop-setup-deepseek)
   ;; After the agents, whose sessions it reads; off unless asked for.
   (lispm-desktop-setup-kernel)
   ;; After init, so personal.el can still set `lispm-desktop-window-manager'.

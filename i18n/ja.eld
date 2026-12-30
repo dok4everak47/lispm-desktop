@@ -1671,4 +1671,6 @@ Rust のパッケージマネージャ Cargo が
   ("Skipped because of local changes: %s.  Clean them before updating all parts." . "ローカルの変更によりスキップ：%s。すべてをアップデートする前に整理してください。")
   ("Blocked by local changes" . "ローカルの変更により保留")
   ("Auto-approve outside root and always-ask tools" . "ルート外への書き込みと常に確認するツールを自動承認")
-  ("when the tool class is set to Allow" . "ツール分類が「許可」の場合")))
+  ("when the tool class is set to Allow" . "ツール分類が「許可」の場合")
+  ("Session has no id" . "セッションに ID がありません")
+  ("Title must not be empty" . "タイトルを空にすることはできません")))
