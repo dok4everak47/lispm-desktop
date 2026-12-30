@@ -1293,21 +1293,25 @@ from a longer outline are hidden."
 or (0 . 0) when PARENT is nil, the computer's screen itself.
 On macOS `frame-edges' already places PARENT on the screen; elsewhere a
 child frame's `frame-position' counts from its parent's inside, so the
-positions of the frames up to the root are added together."
+positions of the frames up to the root are added together.  A parent that
+is not a live frame, or old enough to lack a frame type, still answers
+through `frame-edges' as it did before; callers and tests sometimes pass
+plain symbols in place of frames."
   (if (null parent)
       '(0 . 0)
-    (if (eq (lispm-desktop-frame-type parent) 'ns)
-        (pcase-let ((`(,left ,top . ,_) (frame-edges parent 'native-edges)))
-          (cons left top))
-      (let ((x 0)
-            (y 0)
-            (frame parent))
-        (while frame
-          (pcase-let ((`(,left . ,top) (frame-position frame)))
-            (setq x (+ x (or left 0))
-                  y (+ y (or top 0))))
-          (setq frame (frame-parent frame)))
-        (cons x y)))))
+    (let ((type (lispm-desktop-frame-type parent)))
+      (if (or (null type) (eq type 'ns))
+          (pcase-let ((`(,left ,top . ,_) (frame-edges parent 'native-edges)))
+            (cons left top))
+        (let ((x 0)
+              (y 0)
+              (frame parent))
+          (while (and frame (not (eq frame (frame-parent frame))))
+            (pcase-let ((`(,left . ,top) (frame-position frame)))
+              (setq x (+ x (or left 0))
+                    y (+ y (or top 0))))
+            (setq frame (frame-parent frame)))
+          (cons x y))))))
 
 (defun lispm-desktop-platinum-pointer-position ()
   "Return where the mouse is on the computer's screen, (X . Y) in pixels,
